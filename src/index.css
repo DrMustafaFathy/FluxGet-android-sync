@@ -1,0 +1,102 @@
+@import "tailwindcss";
+@source not "../android_repo";
+@source not "../phase1_changed_files";
+@source not "../repomix-output-DrMustafaFathy-Browser.git.md";
+
+:root {
+  --cb-primary: #7053B5;
+  --cb-surface: #EBE3FA;
+  --cb-background: #F3EEFF;
+  --cb-address-bar: #E2D7F5;
+  --cb-card: #FFFFFF;
+  --cb-card-subtle: #F7F4FC;
+  --cb-text: #18141F;
+  --cb-text-muted: #5C546B;
+  --cb-border: rgba(24, 20, 31, 0.12);
+  --cb-primary-fg: #FFFFFF;
+  --cb-danger: #B01E30;
+  --cb-success: #1E9C5E;
+  --cb-warning: #B5821E;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  background-color: var(--cb-background);
+  color: var(--cb-text);
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre,
+.font-mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--cb-border);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--cb-text-muted);
+}
+
+.cb-panel {
+  background-color: var(--cb-card);
+  border: 1px solid var(--cb-border);
+}
+
+.cb-surface {
+  background-color: var(--cb-surface);
+  border: 1px solid var(--cb-border);
+}
+
+.cb-input {
+  background-color: var(--cb-address-bar);
+  color: var(--cb-text);
+  border: 1px solid var(--cb-border);
+}
+
+.cb-input:focus {
+  outline: 2px solid var(--cb-primary);
+  outline-offset: -1px;
+}
+
+.cb-btn-primary {
+  background-color: var(--cb-primary);
+  color: var(--cb-primary-fg);
+}
+
+.cb-btn-primary:hover {
+  filter: brightness(1.06);
+}
+
+.cb-btn-ghost:hover {
+  background-color: var(--cb-address-bar);
+}
+
+.cb-text-muted {
+  color: var(--cb-text-muted);
+}
+
+.cb-border {
+  border-color: var(--cb-border);
+}

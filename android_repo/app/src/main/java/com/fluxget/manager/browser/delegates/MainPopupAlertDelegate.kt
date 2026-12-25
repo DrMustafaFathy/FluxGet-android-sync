@@ -1,0 +1,72 @@
+package com.fluxget.manager.browser.delegates
+
+import com.fluxget.manager.R
+import com.fluxget.manager.browser.MainActivity
+import com.fluxget.manager.browser.dialogs.PopupAlertRequest
+import com.fluxget.manager.browser.webview.FluxGetWebViewClient
+import com.fluxget.manager.ui.showFluxGetDestinationSnackbar
+import android.net.Uri
+
+internal fun MainActivity.showPopupAlertDialog(
+    newUrl: String,
+    isIncognito: Boolean,
+    sourceTabId: String? = null,
+    isUserGesture: Boolean = false
+) {
+    if (uiState.isFullscreen && !isUserGesture) return
+    val sourceTab = tabManager.find(sourceTabId) ?: tabManager.activeTab
+    val sourceUrl = sourceTab?.webView?.url
+    val sourceHost = sourceUrl
+        ?.let { Uri.parse(it).host?.takeIf { h -> h.isNotEmpty() } ?: it }
+        ?: getString(R.string.popup_alert_source_unknown)
+
+    val onAllow: () -> Unit = {
+        val uri = Uri.parse(newUrl)
+        val scheme = uri.scheme?.lowercase()
+        val activeWebView = tabManager.activeTab?.webView
+        val client = activeWebView?.webViewClient as? FluxGetWebViewClient
+        if ((scheme == "http" || scheme == "https") && !isUserGesture && !isSameOrigin(sourceUrl, newUrl)) {
+            if (client == null || !client.tryOpenInApp(activeWebView, uri)) {
+                openNewTab(isIncognito = isIncognito, url = newUrl, openerTabId = sourceTabId)
+            }
+        } else {
+            openNewTab(isIncognito = isIncognito, url = newUrl, openerTabId = sourceTabId)
+        }
+    }
+
+    if (isUserGesture || isSameOrigin(sourceUrl, newUrl)) {
+        onAllow()
+        return
+    }
+
+    if (prefs.getString("popup_alert_style", "dialog") == "snackbar") {
+        uiState.popupAlertRequest = null
+        showFluxGetDestinationSnackbar(
+            message = getString(R.string.popup_alert_snackbar_message, sourceHost),
+            destination = newUrl,
+            actionLabel = getString(R.string.popup_alert_snackbar_action),
+            onAction = onAllow
+        )
+        return
+    }
+
+    uiState.popupAlertRequest = PopupAlertRequest(
+        sourceHost = sourceHost,
+        newUrl = newUrl,
+        onAllow = onAllow
+    )
+}
+
+private fun isSameOrigin(sourceUrl: String?, targetUrl: String): Boolean {
+    val source = sourceUrl?.let { Uri.parse(it) } ?: return false
+    val target = Uri.parse(targetUrl)
+    val sourceScheme = source.scheme?.lowercase() ?: return false
+    val targetScheme = target.scheme?.lowercase() ?: return false
+    if (sourceScheme != targetScheme || (sourceScheme != "http" && sourceScheme != "https")) return false
+    val sourceHost = source.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+    val targetHost = target.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: return false
+    return sourceHost == targetHost && effectivePort(source, sourceScheme) == effectivePort(target, targetScheme)
+}
+
+private fun effectivePort(uri: Uri, scheme: String): Int =
+    uri.port.takeIf { it != -1 } ?: if (scheme == "https") 443 else 80
