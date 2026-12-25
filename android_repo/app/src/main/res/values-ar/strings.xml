@@ -3157,4 +3157,11 @@
     <string name="grabber_min_size_any">أي حجم</string>
     <string name="grabber_min_size_hint">تبقى الملفات ذات الحجم غير المعروف ظاهرة دائمًا.</string>
     <string name="grabber_no_match_filters_hint">فعّل المزيد من أنواع الملفات أو امسح البحث أو عدّل عوامل التصفية.</string>
+    <string name="download_island_prev">التحميل السابق</string>
+    <string name="download_island_next">التحميل التالي</string>
+    <string name="download_island_close">إغلاق الجزيرة الديناميكية</string>
+    <string name="download_island_toggle_pause">إيقاف التحميل مؤقتًا</string>
+    <string name="download_island_toggle_resume">استئناف التحميل</string>
+    <string name="download_island_position">%1$d/%2$d</string>
+    <string name="download_island_live_next">التالي</string>
 </resources>

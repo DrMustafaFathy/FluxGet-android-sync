@@ -3153,4 +3153,11 @@
     <string name="grabber_min_size_any">Any size</string>
     <string name="grabber_min_size_hint">Files with an unknown size always stay visible.</string>
     <string name="grabber_no_match_filters_hint">Turn on more file types, clear the search or adjust the filters.</string>
+    <string name="download_island_prev">Previous download</string>
+    <string name="download_island_next">Next download</string>
+    <string name="download_island_close">Dismiss dynamic island</string>
+    <string name="download_island_toggle_pause">Pause download</string>
+    <string name="download_island_toggle_resume">Resume download</string>
+    <string name="download_island_position">%1$d/%2$d</string>
+    <string name="download_island_live_next">Next</string>
 </resources>

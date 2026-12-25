@@ -1309,6 +1309,7 @@ object FluxGetDownloadManager {
         nm.cancel(id)
         DownloadNotificationHelper.cancelCompleteNotification(context, id)
         _downloads.update { list -> list.filterNot { it.id == id } }
+        DownloadNotificationHelper.onItemRemoved(context, id)
         val appCtx = appContext
         applicationScope.launch {
             jobs.forEach { j ->

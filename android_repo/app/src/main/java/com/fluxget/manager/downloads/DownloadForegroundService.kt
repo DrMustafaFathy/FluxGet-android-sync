@@ -102,6 +102,11 @@ class DownloadForegroundService : LifecycleService() {
         super.onDestroy()
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        DownloadNotificationHelper.onAppClosed(applicationContext)
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         val notification = DownloadNotificationHelper.buildSummaryNotification(this, FluxGetDownloadManager.activeCount())
