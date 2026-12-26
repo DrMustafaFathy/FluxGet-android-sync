@@ -190,7 +190,7 @@ internal object ParallelDownloader {
             val finished = ranges.count { it.complete }
             "Parallel download · ${ranges.size} ranges · " +
                 (if (autoConnections) "auto connections, starting at ${ceiling.get()} of up to $connectionCap" else "up to ${ceiling.get()} connections") +
-                " over HTTP/2 or HTTP/1.1" +
+                " over dedicated HTTP/1.1 connections" +
                 (if (finished > 0) " · $finished ranges already finished" else "")
         }
 

@@ -47,8 +47,13 @@ object YtDlpEngine {
     private const val TAG = "YtDlpEngine"
     private const val PROCESS_PREFIX = "fluxget_ytdlp_"
 
+    private const val PREFS_NAME = "fluxget_ytdlp"
+    private const val KEY_LAST_AUTO_UPDATE_MS = "last_auto_update_ms"
+    private const val AUTO_UPDATE_COOLDOWN_MS = 6L * 60L * 60L * 1000L
+
     private val initScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val initMutex = Mutex()
+    private val updateMutex = Mutex()
     private val cancelledIds = ConcurrentHashMap.newKeySet<Int>()
 
     @Volatile
@@ -59,6 +64,27 @@ object YtDlpEngine {
 
     @Volatile
     private var lastInitError: String? = null
+
+    private data class AttemptSpec(
+        val label: String,
+        val format: String,
+        val useFfmpegPostProcess: Boolean,
+        val playerClientArg: String? = null,
+        val clearCache: Boolean = false,
+        val useJsRuntime: Boolean = true,
+        val useRemoteComponents: Boolean = true,
+        val forceIpv4: Boolean = false
+    )
+
+    private data class AttemptOutcome(
+        val succeeded: Boolean,
+        val cancelled: Boolean,
+        val outputFile: File? = null,
+        val error: YtDlpError? = null,
+        val rawErrorText: String = "",
+        val diagSuffix: String = "",
+        val hints: Set<String> = emptySet()
+    )
 
     fun initAsync(context: Context) {
         val appContext = context.applicationContext
@@ -111,17 +137,61 @@ object YtDlpEngine {
                 lastInitError ?: appContext.getString(R.string.ytdlp_error_engine_init)
             )
         }
-        try {
-            val status = YoutubeDL.getInstance().updateYoutubeDL(appContext, YoutubeDL.UpdateChannel.STABLE)
-            val version = runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull().orEmpty()
-            when (status) {
-                YoutubeDL.UpdateStatus.DONE -> YtDlpUpdateResult.Updated(version.ifBlank { "latest" })
-                YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> YtDlpUpdateResult.UpToDate(version.ifBlank { "latest" })
-                else -> YtDlpUpdateResult.UpToDate(version.ifBlank { "latest" })
+        updateMutex.withLock {
+            try {
+                val status = YoutubeDL.getInstance().updateYoutubeDL(appContext, YoutubeDL.UpdateChannel.STABLE)
+                val version = runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull().orEmpty()
+                markAutoUpdateAttempted(appContext)
+                when (status) {
+                    YoutubeDL.UpdateStatus.DONE -> YtDlpUpdateResult.Updated(version.ifBlank { "latest" })
+                    YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE -> YtDlpUpdateResult.UpToDate(version.ifBlank { "latest" })
+                    else -> YtDlpUpdateResult.UpToDate(version.ifBlank { "latest" })
+                }
+            } catch (e: Throwable) {
+                Log.e(TAG, "Failed to update yt-dlp", e)
+                YtDlpUpdateResult.Failure(e.message ?: e.javaClass.simpleName)
             }
-        } catch (e: Throwable) {
-            Log.e(TAG, "Failed to update yt-dlp", e)
-            YtDlpUpdateResult.Failure(e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    /**
+     * Best-effort automatic yt-dlp update triggered only after YouTube returns HTTP 403 /
+     * challenge failures. Tries NIGHTLY first for the newest YouTube fixes, then STABLE.
+     * Protected by a cooldown so failing videos never hammer GitHub repeatedly.
+     */
+    private suspend fun tryAutoUpdateOnYouTubeFailure(appContext: Context): Boolean = updateMutex.withLock {
+        val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val lastMs = prefs.getLong(KEY_LAST_AUTO_UPDATE_MS, 0L)
+        val now = System.currentTimeMillis()
+        if (lastMs > 0L && now - lastMs < AUTO_UPDATE_COOLDOWN_MS) {
+            return@withLock false
+        }
+        markAutoUpdateAttempted(appContext)
+        val channels = listOf(YoutubeDL.UpdateChannel.NIGHTLY, YoutubeDL.UpdateChannel.STABLE)
+        for (channel in channels) {
+            try {
+                val status = YoutubeDL.getInstance().updateYoutubeDL(appContext, channel)
+                val newVersion = runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull().orEmpty()
+                Log.i(TAG, "Auto-update yt-dlp ($channel) status=$status version=$newVersion")
+                if (status == YoutubeDL.UpdateStatus.DONE) {
+                    return@withLock true
+                }
+                if (status == YoutubeDL.UpdateStatus.ALREADY_UP_TO_DATE && channel == YoutubeDL.UpdateChannel.NIGHTLY) {
+                    return@withLock false
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "Auto-update yt-dlp ($channel) failed: ${e.message}")
+            }
+        }
+        false
+    }
+
+    private fun markAutoUpdateAttempted(appContext: Context) {
+        runCatching {
+            appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putLong(KEY_LAST_AUTO_UPDATE_MS, System.currentTimeMillis())
+                .apply()
         }
     }
 
@@ -182,7 +252,8 @@ object YtDlpEngine {
                     userAgent = userAgent,
                     referer = referer,
                     isYouTube = isYouTube,
-                    useJsRuntime = true
+                    useJsRuntime = true,
+                    useRemoteComponents = true
                 )
             }
             val response = YoutubeDL.getInstance().execute(request, processId)
@@ -242,6 +313,7 @@ object YtDlpEngine {
         val matched = YtFbUrlMatcher.extract(sourceUrl)
         val targetUrl = matched?.url ?: sourceUrl
         val isYouTube = matched?.platform == MediaPlatform.YOUTUBE
+        val hasQuickJs = File(appContext.applicationInfo.nativeLibraryDir, "libqjs.so").exists()
         val cookieFile = if (useBrowserCookies && !cookies.isNullOrBlank()) {
             writeEphemeralCookieFile(appContext, targetUrl, cookies)
         } else {
@@ -251,18 +323,10 @@ object YtDlpEngine {
         val safeStem = "media_$downloadId"
         val outputTemplate = File(outputDir, "$safeStem.%(ext)s").absolutePath
         val primaryFormat = resolveDownloadFormat(formatSelector, targetExtension, extractAudioFormat, ffmpegReady)
+        val hlsOrProgressiveFormat = resolveResilientFormat(formatSelector, targetExtension, extractAudioFormat)
         val progressiveFormat = resolveDownloadFormat(formatSelector, targetExtension, extractAudioFormat, ffmpegAvailable = false)
 
-        data class AttemptSpec(
-            val label: String,
-            val format: String,
-            val useFfmpegPostProcess: Boolean,
-            val playerClientArg: String? = null,
-            val clearCache: Boolean = false,
-            val useJsRuntime: Boolean = true
-        )
-
-        val attempts = mutableListOf(
+        val initialAttempts = mutableListOf(
             AttemptSpec(
                 label = "primary",
                 format = primaryFormat,
@@ -270,177 +334,331 @@ object YtDlpEngine {
             )
         )
         if (isYouTube) {
-            attempts.add(
+            initialAttempts.add(
                 AttemptSpec(
-                    label = "yt_android_progressive",
-                    format = progressiveFormat,
+                    label = "yt_tv_hls",
+                    format = hlsOrProgressiveFormat,
                     useFfmpegPostProcess = false,
-                    playerClientArg = "youtube:player_client=android,web_safari,web",
+                    playerClientArg = "youtube:player_client=tv,web_embedded,web",
                     clearCache = true
                 )
             )
-            attempts.add(
+            initialAttempts.add(
                 AttemptSpec(
-                    label = "yt_embedded_progressive",
+                    label = "yt_android_ipv4",
                     format = progressiveFormat,
                     useFfmpegPostProcess = false,
-                    playerClientArg = "youtube:player_client=web_embedded,android_vr,web"
+                    playerClientArg = "youtube:player_client=android,ios,mweb",
+                    forceIpv4 = true
                 )
             )
         }
 
-        try {
-            runCatching { onProgress(YtDlpProgress.Preparing) }
+        fun runAttempt(
+            spec: AttemptSpec,
+            installedVersion: String,
+            didAutoUpdate: Boolean
+        ): AttemptOutcome {
+            val capturedErrorLine = StringBuilder()
+            val capturedHints = LinkedHashSet<String>()
 
-            var lastFailure: YtDlpError? = null
-            var disableJsOnRetry = false
+            fun recordLineHint(line: String) {
+                val lower = line.lowercase()
+                if (!lower.contains("warning:") && !lower.contains("error:")) return
+                synchronized(capturedHints) {
+                    when {
+                        lower.contains("sabr") -> capturedHints.add("sabr")
+                        lower.contains("po token") || lower.contains("pot ") -> capturedHints.add("po-token")
+                        lower.contains("no supported javascript runtime") || lower.contains("js runtime") -> capturedHints.add("js-runtime")
+                        lower.contains("n challenge") || lower.contains("n-challenge") -> capturedHints.add("n-challenge")
+                        lower.contains("remote component") || lower.contains("ejs") -> capturedHints.add("ejs")
+                        lower.contains("signature") || lower.contains("sig ") -> capturedHints.add("sig")
+                        lower.contains("no such option") -> capturedHints.add("bad-flag")
+                        lower.contains("403") -> capturedHints.add("403")
+                    }
+                }
+            }
 
-            for (attemptIdx in attempts.indices) {
-                val baseSpec = attempts[attemptIdx]
-                val spec = if (disableJsOnRetry) baseSpec.copy(useJsRuntime = false) else baseSpec
+            var attemptErrorText = ""
+            var diagTag = ""
+            var exitSuccess = false
 
-                if (attemptIdx > 0) {
-                    cleanPartialFiles(outputDir)
-                    Log.w(TAG, "Retrying yt-dlp download #$downloadId with ${spec.label} (fmt=${spec.format}, js=${spec.useJsRuntime})")
+            try {
+                val request = YoutubeDLRequest(targetUrl).apply {
+                    addOption("-f", spec.format)
+                    addOption("--no-playlist")
+                    addOption("--no-mtime")
+                    addOption("--newline")
+                    addOption("--continue")
+                    addOption("--retries", "3")
+                    addOption("--fragment-retries", "3")
+                    addOption("--socket-timeout", "30")
+                    if (spec.forceIpv4) {
+                        addOption("-4")
+                    }
+                    if (spec.clearCache) {
+                        addOption("--rm-cache-dir")
+                    }
+                    if (!spec.playerClientArg.isNullOrBlank()) {
+                        addOption("--extractor-args", spec.playerClientArg)
+                    }
+                    addOption("-o", outputTemplate)
+                    if (extractAudioFormat != null && spec.useFfmpegPostProcess) {
+                        addOption("-x")
+                        addOption("--audio-format", extractAudioFormat)
+                        addOption("--audio-quality", "0")
+                    } else if (targetExtension.equals("mp4", true) && spec.useFfmpegPostProcess && spec.format.contains('+')) {
+                        addOption("--merge-output-format", "mp4")
+                    }
+                    applyCommonOptions(
+                        context = appContext,
+                        cookieFile = cookieFile,
+                        userAgent = userAgent,
+                        referer = referer,
+                        isYouTube = isYouTube,
+                        useJsRuntime = spec.useJsRuntime,
+                        useRemoteComponents = spec.useRemoteComponents
+                    )
                 }
 
-                val capturedErrorLine = StringBuilder()
-                var attemptErrorText = ""
-                var diagSuffix = ""
-
-                try {
-                    val request = YoutubeDLRequest(targetUrl).apply {
-                        addOption("-f", spec.format)
-                        addOption("--no-playlist")
-                        addOption("--no-mtime")
-                        addOption("--newline")
-                        addOption("--continue")
-                        addOption("--retries", "3")
-                        addOption("--fragment-retries", "3")
-                        addOption("--socket-timeout", "30")
-                        if (spec.clearCache) {
-                            addOption("--rm-cache-dir")
-                        }
-                        if (!spec.playerClientArg.isNullOrBlank()) {
-                            addOption("--extractor-args", spec.playerClientArg)
-                        }
-                        addOption("-o", outputTemplate)
-                        if (extractAudioFormat != null && spec.useFfmpegPostProcess) {
-                            addOption("-x")
-                            addOption("--audio-format", extractAudioFormat)
-                            addOption("--audio-quality", "0")
-                        } else if (targetExtension.equals("mp4", true) && spec.useFfmpegPostProcess && spec.format.contains('+')) {
-                            addOption("--merge-output-format", "mp4")
-                        }
-                        applyCommonOptions(
-                            context = appContext,
-                            cookieFile = cookieFile,
-                            userAgent = userAgent,
-                            referer = referer,
-                            isYouTube = isYouTube,
-                            useJsRuntime = spec.useJsRuntime
-                        )
-                    }
-
-                    val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
-                        if (!line.isNullOrBlank() && (
-                                line.contains("ERROR:", ignoreCase = true) ||
-                                    line.contains("Postprocessing", ignoreCase = true) && line.contains("fail", ignoreCase = true)
-                                )
+                val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
+                    if (!line.isNullOrBlank()) {
+                        recordLineHint(line)
+                        if (line.contains("ERROR:", ignoreCase = true) ||
+                            (line.contains("Postprocessing", ignoreCase = true) && line.contains("fail", ignoreCase = true))
                         ) {
                             synchronized(capturedErrorLine) {
                                 capturedErrorLine.setLength(0)
                                 capturedErrorLine.append(line.trim())
                             }
                         }
-                        try {
-                            val parsed = YtDlpOutputParser.parseLine(line)
-                            if (parsed != null) {
-                                onProgress(parsed)
-                            } else if (progress >= 0f) {
-                                onProgress(
-                                    YtDlpProgress.Downloading(
-                                        percent = progress.coerceIn(0f, 100f),
-                                        downloadedBytes = null,
-                                        totalBytes = null,
-                                        speedBytesPerSec = null,
-                                        etaSeconds = etaInSeconds.takeIf { it >= 0L }
-                                    )
+                    }
+                    try {
+                        val parsed = YtDlpOutputParser.parseLine(line)
+                        if (parsed != null) {
+                            onProgress(parsed)
+                        } else if (progress >= 0f) {
+                            onProgress(
+                                YtDlpProgress.Downloading(
+                                    percent = progress.coerceIn(0f, 100f),
+                                    downloadedBytes = null,
+                                    totalBytes = null,
+                                    speedBytesPerSec = null,
+                                    etaSeconds = etaInSeconds.takeIf { it >= 0L }
                                 )
-                            }
-                        } catch (ce: CancellationException) {
-                            throw ce
-                        } catch (cbErr: Throwable) {
-                            Log.w(TAG, "Ignoring yt-dlp progress callback error", cbErr)
+                            )
                         }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (cbErr: Throwable) {
+                        Log.w(TAG, "Ignoring yt-dlp progress callback error", cbErr)
                     }
+                }
 
-                    if (downloadId in cancelledIds) {
-                        return@withContext YtDlpDownloadResult.Cancelled
+                if (downloadId in cancelledIds) {
+                    return AttemptOutcome(succeeded = false, cancelled = true)
+                }
+
+                if (response.exitCode == 0) {
+                    val outputFile = findCompletedOutput(outputDir, safeStem, baseNameWithoutExt, targetExtension)
+                    if (outputFile != null && isValidMediaOutput(outputFile)) {
+                        return AttemptOutcome(succeeded = true, cancelled = false, outputFile = outputFile)
                     }
-
-                    if (response.exitCode == 0) {
-                        val outputFile = findCompletedOutput(outputDir, safeStem, baseNameWithoutExt, targetExtension)
-                        if (outputFile != null && isValidMediaOutput(outputFile)) {
-                            return@withContext YtDlpDownloadResult.Success(outputFile)
-                        }
-                        if (outputFile != null) {
-                            safeDelete(outputFile)
-                            lastFailure = YtDlpError(YtDlpErrorKind.INVALID_OUTPUT, "Output file was empty or invalid HTML")
-                        } else {
-                            lastFailure = YtDlpError(YtDlpErrorKind.INVALID_OUTPUT, "No output file produced")
-                        }
-                        continue
+                    if (outputFile != null) {
+                        safeDelete(outputFile)
+                        attemptErrorText = "Output file was empty or invalid HTML"
+                    } else {
+                        attemptErrorText = "No output file produced"
                     }
-
+                    exitSuccess = true
+                    diagTag = "exit=0-invalid"
+                } else {
                     val callbackErr = synchronized(capturedErrorLine) { capturedErrorLine.toString() }
                     attemptErrorText = listOf(callbackErr, response.err, response.out)
                         .filter { !it.isNullOrBlank() }
                         .joinToString("\n")
-                    diagSuffix = "exit=${response.exitCode}, ffmpeg=$ffmpegReady"
-                } catch (e: Throwable) {
-                    if (downloadId in cancelledIds ||
-                        e.message?.contains("canceled", ignoreCase = true) == true ||
-                        e.message?.contains("destroyed", ignoreCase = true) == true
-                    ) {
-                        return@withContext YtDlpDownloadResult.Cancelled
-                    }
-                    val callbackErr = synchronized(capturedErrorLine) { capturedErrorLine.toString() }
-                    attemptErrorText = listOf(callbackErr, e.message)
-                        .filter { !it.isNullOrBlank() }
-                        .joinToString("\n")
-                    diagSuffix = "err=${e.javaClass.simpleName}, ffmpeg=$ffmpegReady"
+                    attemptErrorText.lineSequence().forEach { recordLineHint(it) }
+                    diagTag = "exit=${response.exitCode}"
                 }
-
-                val classified = YtDlpOutputParser.classifyError(attemptErrorText)
-                val detailWithDiag = if (classified.detail.isNotBlank()) {
-                    "${classified.detail} [$diagSuffix]"
-                } else {
-                    diagSuffix
+            } catch (e: Throwable) {
+                if (downloadId in cancelledIds ||
+                    e.message?.contains("canceled", ignoreCase = true) == true ||
+                    e.message?.contains("destroyed", ignoreCase = true) == true
+                ) {
+                    return AttemptOutcome(succeeded = false, cancelled = true)
                 }
-                lastFailure = classified.copy(detail = detailWithDiag)
-                Log.w(TAG, "yt-dlp attempt '${spec.label}' failed ($diagSuffix, fmt=${spec.format}): $attemptErrorText")
-
-                val lowerErr = attemptErrorText.lowercase()
-                if (lowerErr.contains("quickjs") || lowerErr.contains("libqjs") || lowerErr.contains("js runtime") || lowerErr.contains("js-runtime")) {
-                    disableJsOnRetry = true
-                }
-
-                val unrecoverable = when (classified.kind) {
-                    YtDlpErrorKind.DRM_PROTECTED,
-                    YtDlpErrorKind.AGE_RESTRICTED,
-                    YtDlpErrorKind.REGION_BLOCKED,
-                    YtDlpErrorKind.UNAVAILABLE,
-                    YtDlpErrorKind.LIVE_UNSUPPORTED -> true
-                    YtDlpErrorKind.PRIVATE_OR_LOGIN -> !lowerErr.contains("not a bot")
-                    else -> false
-                }
-                if (unrecoverable) break
+                val callbackErr = synchronized(capturedErrorLine) { capturedErrorLine.toString() }
+                attemptErrorText = listOf(callbackErr, e.message)
+                    .filter { !it.isNullOrBlank() }
+                    .joinToString("\n")
+                attemptErrorText.lineSequence().forEach { recordLineHint(it) }
+                diagTag = "err=${e.javaClass.simpleName}"
             }
 
-            YtDlpDownloadResult.Failure(
-                lastFailure ?: YtDlpError(YtDlpErrorKind.UNKNOWN, "Download failed [ffmpeg=$ffmpegReady]")
+            val classified = if (exitSuccess) {
+                YtDlpError(YtDlpErrorKind.INVALID_OUTPUT, attemptErrorText)
+            } else {
+                YtDlpOutputParser.classifyError(attemptErrorText)
+            }
+            val hintsSnapshot = synchronized(capturedHints) { LinkedHashSet(capturedHints) }
+            val hintStr = hintsSnapshot.take(3).joinToString(",")
+            val parts = buildList {
+                add("v=${installedVersion.ifBlank { "?" }}")
+                add(diagTag)
+                add("ffmpeg=$ffmpegReady")
+                add("qjs=$hasQuickJs")
+                if (didAutoUpdate) add("upd=true")
+                if (hintStr.isNotEmpty()) add("hints=$hintStr")
+            }
+            val fullDiag = parts.joinToString(", ")
+            val detailWithDiag = if (classified.detail.isNotBlank()) {
+                "${classified.detail} [$fullDiag]"
+            } else {
+                fullDiag
+            }
+            Log.w(TAG, "yt-dlp attempt '${spec.label}' failed ($fullDiag, fmt=${spec.format}, ipv4=${spec.forceIpv4}, rc=${spec.useRemoteComponents}): $attemptErrorText")
+            return AttemptOutcome(
+                succeeded = false,
+                cancelled = false,
+                error = classified.copy(detail = detailWithDiag),
+                rawErrorText = attemptErrorText,
+                diagSuffix = fullDiag,
+                hints = hintsSnapshot
             )
+        }
+
+        try {
+            runCatching { onProgress(YtDlpProgress.Preparing) }
+
+            var installedVersion = runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull().orEmpty()
+            var lastFailure: YtDlpError? = null
+            var disableJsOnRetry = false
+            var disableRemoteComponentsOnRetry = false
+            var saw403OrChallenge = false
+            var unrecoverableHit = false
+            val allHints = LinkedHashSet<String>()
+
+            fun executeBatch(batch: List<AttemptSpec>, didAutoUpdate: Boolean): File? {
+                for (i in batch.indices) {
+                    var spec = batch[i].copy(
+                        useJsRuntime = batch[i].useJsRuntime && !disableJsOnRetry,
+                        useRemoteComponents = batch[i].useRemoteComponents && !disableRemoteComponentsOnRetry
+                    )
+                    if (i > 0 || didAutoUpdate) {
+                        cleanPartialFiles(outputDir)
+                    }
+
+                    // Allow one immediate same-spec retry if an older yt-dlp rejects a newer flag.
+                    var flagRetriesLeft = 1
+                    while (true) {
+                        val outcome = runAttempt(spec, installedVersion, didAutoUpdate)
+                        if (outcome.cancelled) return null
+                        if (outcome.succeeded && outcome.outputFile != null) return outcome.outputFile
+
+                        allHints.addAll(outcome.hints)
+                        val lowerErr = outcome.rawErrorText.lowercase()
+                        val unsupportedRemoteComponents = lowerErr.contains("no such option") && lowerErr.contains("remote-components")
+                        val unsupportedJsRuntime = lowerErr.contains("no such option") && (lowerErr.contains("js-runtimes") || lowerErr.contains("js-runtime"))
+
+                        if (flagRetriesLeft > 0 && (unsupportedRemoteComponents || unsupportedJsRuntime)) {
+                            flagRetriesLeft--
+                            if (unsupportedRemoteComponents) {
+                                disableRemoteComponentsOnRetry = true
+                                spec = spec.copy(useRemoteComponents = false)
+                            }
+                            if (unsupportedJsRuntime) {
+                                disableJsOnRetry = true
+                                spec = spec.copy(useJsRuntime = false)
+                            }
+                            Log.w(TAG, "Retrying '${spec.label}' without unsupported flag (rc=${spec.useRemoteComponents}, js=${spec.useJsRuntime})")
+                            continue
+                        }
+
+                        if (lowerErr.contains("quickjs") || lowerErr.contains("libqjs") || lowerErr.contains("js runtime")) {
+                            disableJsOnRetry = true
+                        }
+                        if (lowerErr.contains("403") || lowerErr.contains("forbidden") ||
+                            lowerErr.contains("n challenge") || lowerErr.contains("signature") ||
+                            lowerErr.contains("unable to download video data")
+                        ) {
+                            saw403OrChallenge = true
+                        }
+
+                        outcome.error?.let { lastFailure = it }
+                        val kind = outcome.error?.kind
+                        val unrecoverable = when (kind) {
+                            YtDlpErrorKind.DRM_PROTECTED,
+                            YtDlpErrorKind.AGE_RESTRICTED,
+                            YtDlpErrorKind.REGION_BLOCKED,
+                            YtDlpErrorKind.UNAVAILABLE,
+                            YtDlpErrorKind.LIVE_UNSUPPORTED -> true
+                            YtDlpErrorKind.PRIVATE_OR_LOGIN -> !lowerErr.contains("not a bot")
+                            else -> false
+                        }
+                        if (unrecoverable) {
+                            unrecoverableHit = true
+                        }
+                        break
+                    }
+                    if (unrecoverableHit || downloadId in cancelledIds) break
+                }
+                return null
+            }
+
+            executeBatch(initialAttempts, didAutoUpdate = false)?.let { file ->
+                return@withContext YtDlpDownloadResult.Success(file)
+            }
+            if (downloadId in cancelledIds) {
+                return@withContext YtDlpDownloadResult.Cancelled
+            }
+
+            // If YouTube rejected all initial attempts with 403 / challenge failure, try one
+            // automatic yt-dlp update (NIGHTLY -> STABLE, cooldown-protected) and retry cleanly.
+            if (isYouTube && !unrecoverableHit && saw403OrChallenge) {
+                val updated = tryAutoUpdateOnYouTubeFailure(appContext)
+                if (downloadId in cancelledIds) {
+                    return@withContext YtDlpDownloadResult.Cancelled
+                }
+                if (updated) {
+                    installedVersion = runCatching { YoutubeDL.getInstance().version(appContext) }.getOrNull().orEmpty()
+                    disableJsOnRetry = false
+                    disableRemoteComponentsOnRetry = false
+                    runCatching { onProgress(YtDlpProgress.Preparing) }
+                    val postUpdateAttempts = listOf(
+                        AttemptSpec(
+                            label = "post_update_primary",
+                            format = primaryFormat,
+                            useFfmpegPostProcess = ffmpegReady,
+                            clearCache = true
+                        ),
+                        AttemptSpec(
+                            label = "post_update_android_ipv4",
+                            format = progressiveFormat,
+                            useFfmpegPostProcess = false,
+                            playerClientArg = "youtube:player_client=android,tv,web",
+                            forceIpv4 = true
+                        )
+                    )
+                    executeBatch(postUpdateAttempts, didAutoUpdate = true)?.let { file ->
+                        return@withContext YtDlpDownloadResult.Success(file)
+                    }
+                    if (downloadId in cancelledIds) {
+                        return@withContext YtDlpDownloadResult.Cancelled
+                    }
+                }
+            }
+
+            val baseError = lastFailure ?: YtDlpError(
+                YtDlpErrorKind.UNKNOWN,
+                "Download failed [v=${installedVersion.ifBlank { "?" }}, ffmpeg=$ffmpegReady, qjs=$hasQuickJs]"
+            )
+            val missingHints = allHints.filterNot { baseError.detail.contains(it) }.take(4)
+            val finalError = if (missingHints.isNotEmpty()) {
+                baseError.copy(detail = "${baseError.detail} {${missingHints.joinToString(",")}}")
+            } else {
+                baseError
+            }
+            YtDlpDownloadResult.Failure(finalError)
         } finally {
             safeDelete(cookieFile)
             cancelledIds.remove(downloadId)
@@ -464,6 +682,22 @@ object YtDlpEngine {
             "best[height<=$heightMatch][ext=mp4]/best[height<=$heightMatch]/best[ext=mp4]/best"
         } else {
             "best[ext=mp4]/best"
+        }
+    }
+
+    private fun resolveResilientFormat(
+        formatSelector: String,
+        targetExtension: String,
+        extractAudioFormat: String?
+    ): String {
+        if (extractAudioFormat != null || targetExtension.equals("m4a", true) || targetExtension.equals("mp3", true)) {
+            return "bestaudio[protocol^=m3u8]/bestaudio[ext=m4a]/bestaudio/best"
+        }
+        val heightMatch = Regex("""height[=<]+(\d+)""").find(formatSelector)?.groupValues?.getOrNull(1)
+        return if (heightMatch != null) {
+            "best[protocol^=m3u8][height<=$heightMatch]/best[height<=$heightMatch][ext=mp4]/best[height<=$heightMatch]/best[protocol^=m3u8]/best[ext=mp4]/best"
+        } else {
+            "best[protocol^=m3u8]/best[ext=mp4]/best"
         }
     }
 
@@ -499,12 +733,17 @@ object YtDlpEngine {
         userAgent: String,
         referer: String,
         isYouTube: Boolean,
-        useJsRuntime: Boolean
+        useJsRuntime: Boolean,
+        useRemoteComponents: Boolean
     ) {
         if (useJsRuntime) {
             val qjs = File(context.applicationInfo.nativeLibraryDir, "libqjs.so")
             if (qjs.exists()) {
                 addOption("--js-runtimes", "quickjs:${qjs.absolutePath}")
+                // Allow yt-dlp to fetch the EJS challenge-solver scripts required with QuickJS.
+                if (isYouTube && useRemoteComponents) {
+                    addOption("--remote-components", "ejs:github")
+                }
             }
         }
         if (cookieFile != null && cookieFile.exists()) {

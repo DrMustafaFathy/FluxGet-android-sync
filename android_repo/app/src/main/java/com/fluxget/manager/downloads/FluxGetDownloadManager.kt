@@ -69,7 +69,10 @@ object FluxGetDownloadManager {
     internal val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     internal val rangedHttpClient: OkHttpClient by lazy {
-        httpClient.newBuilder().protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1)).build()
+        // Use HTTP/1.1 so concurrent Range requests open dedicated TCP sockets
+        // instead of multiplexing onto one HTTP/2 connection (which gets capped
+        // to single-connection speed on carriers that throttle per TCP stream).
+        httpClient.newBuilder().protocols(listOf(Protocol.HTTP_1_1)).build()
     }
 
     internal val globalSpeedLimiter = SpeedLimiter(0L)
