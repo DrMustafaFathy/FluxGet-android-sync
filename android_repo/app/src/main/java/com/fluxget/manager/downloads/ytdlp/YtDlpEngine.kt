@@ -382,7 +382,7 @@ object YtDlpEngine {
                         addOption("--downloader", "libaria2c.so")
                         addOption(
                             "--downloader-args",
-                            "aria2c:--continue=true --max-connection-per-server=8 --split=8 --min-split-size=1M --file-allocation=none --summary-interval=1 --console-log-level=warn --download-result=hide"
+                            "aria2c:--continue=true --max-connection-per-server=8 --split=8 --min-split-size=1M --file-allocation=none --summary-interval=1 --console-log-level=notice --show-console-readout=false --enable-color=false --download-result=hide"
                         )
                     } else {
                         // Break YouTube's single-stream throttling into 10MB chunks and parallelize fragments.
@@ -421,7 +421,7 @@ object YtDlpEngine {
                         val parsed = YtDlpOutputParser.parseLine(line)
                         if (parsed != null) {
                             onProgress(parsed)
-                        } else if (progress >= 0f && !spec.useAria2c) {
+                        } else if (progress >= 0f) {
                             onProgress(
                                 YtDlpProgress.Downloading(
                                     percent = progress.coerceIn(0f, 100f),

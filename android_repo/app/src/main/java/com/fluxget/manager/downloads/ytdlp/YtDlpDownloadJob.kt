@@ -2,6 +2,7 @@ package com.fluxget.manager.downloads.ytdlp
 
 import android.content.Context
 import android.os.SystemClock
+import android.system.Os
 import com.fluxget.manager.downloads.DownloadFileHelper
 import com.fluxget.manager.downloads.DownloadItem
 import com.fluxget.manager.downloads.DownloadLifecycle
@@ -15,20 +16,56 @@ import com.fluxget.manager.downloads.StreamStage
 import com.fluxget.manager.downloads.withClockStarted
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
  * Clean YouTube-only download job rebuilt from scratch.
- * Uses a monotonic dual-stream progress tracker so `bytesDownloaded`, `totalBytes`,
- * and percentage NEVER shrink or jump back to 0% when yt-dlp switches from video to audio.
+ * Uses a monotonic dual-stream progress tracker combined with a real-time physical disk-blocks
+ * poller (`Os.stat().st_blocks`) so progress, bytes, and speed update smoothly even when
+ * `aria2c` stdout is block-buffered on Android pipes.
  */
 internal object YtDlpDownloadJob {
 
     private const val PROGRESS_PUBLISH_INTERVAL_MS = 250L
+    private const val DISK_POLL_INTERVAL_MS = 400L
+    private const val PARSER_SPEED_STALE_MS = 2500L
+    private const val DISK_SPEED_IDLE_MS = 3000L
 
     fun stagingDirFor(context: Context, id: Int): File =
         File(context.filesDir, "ytdlp_staging/ytdlp_$id")
+
+    /**
+     * Measures actual allocated bytes written to flash inside [dir], avoiding sparse-file
+     * false jumps caused by `aria2c --file-allocation=none --split=8`.
+     */
+    private fun measureStagingBytes(dir: File): Long {
+        val files = dir.listFiles() ?: return 0L
+        var sum = 0L
+        for (file in files) {
+            if (!file.isFile) continue
+            val name = file.name
+            if (name.endsWith(".aria2", ignoreCase = true) ||
+                name.endsWith(".ytdl", ignoreCase = true)
+            ) {
+                continue
+            }
+            val bytes = try {
+                val stat = Os.stat(file.absolutePath)
+                val allocated = (stat.st_blocks.coerceAtLeast(0L)) * 512L
+                if (stat.st_size > 0L) minOf(allocated, stat.st_size) else allocated
+            } catch (_: Throwable) {
+                // Only fall back to logical size if POSIX stat itself is unavailable.
+                file.length().coerceAtLeast(0L)
+            }
+            sum += bytes
+        }
+        return sum
+    }
 
     private class StreamTracker(private val expectedTotalBytes: Long) {
         private var completedBytes = 0L
@@ -93,12 +130,27 @@ internal object YtDlpDownloadJob {
                 maxPublishedDownloaded = totalDownloaded
             }
 
-            val knownSum = completedBytes + activeTotal
-            val bestTotal = maxOf(expectedTotalBytes.coerceAtLeast(0L), knownSum, maxPublishedDownloaded)
-            if (bestTotal > maxPublishedTotal) {
-                maxPublishedTotal = bestTotal
-            }
+            return buildSnapshotLocked()
+        }
 
+        @Synchronized
+        fun onDiskBytes(diskTotalBytes: Long): Triple<Long, Long, Int> {
+            if (diskTotalBytes > maxPublishedDownloaded) {
+                maxPublishedDownloaded = diskTotalBytes
+            }
+            return buildSnapshotLocked()
+        }
+
+        private fun buildSnapshotLocked(): Triple<Long, Long, Int> {
+            val knownSum = completedBytes + activeTotal
+            val expected = expectedTotalBytes.coerceAtLeast(0L)
+            val hasKnownTotal = expected > 0L || knownSum > 0L || maxPublishedTotal > 0L
+            if (hasKnownTotal) {
+                val bestTotal = maxOf(expected, knownSum, maxPublishedDownloaded)
+                if (bestTotal > maxPublishedTotal) {
+                    maxPublishedTotal = bestTotal
+                }
+            }
             val finalTotal = if (maxPublishedTotal > 0L) maxPublishedTotal else -1L
             return Triple(maxPublishedDownloaded, finalTotal, streamIndex)
         }
@@ -127,6 +179,7 @@ internal object YtDlpDownloadJob {
         val ext = source.extension.ifBlank { "mp4" }
         val initialExpectedTotal = source.estimatedBytes?.takeIf { it > 0L } ?: -1L
         val tracker = StreamTracker(initialExpectedTotal)
+        val stateLock = Any()
 
         var item = initialItem.withClockStarted().copy(
             status = DownloadStatus.CONNECTING,
@@ -141,46 +194,63 @@ internal object YtDlpDownloadJob {
         DownloadNotificationHelper.showProgressNotification(context, item)
 
         var lastPublishMs = 0L
+        var lastParserSpeedAt = 0L
+        var postProcessing = false
+        var resetBaseline = false
         var keepStagingForResume = false
 
         try {
-            val result = YtDlpEngine.download(
-                context = context,
-                downloadId = item.id,
-                sourceUrl = source.sourceUrl,
-                formatSelector = source.formatSelector,
-                outputDir = stagingDir,
-                baseNameWithoutExt = baseName,
-                targetExtension = ext,
-                extractAudioFormat = source.extractAudioFormat,
-                onResetProgress = {
-                    tracker.reset()
-                    item = item.copy(
-                        status = DownloadStatus.CONNECTING,
-                        bytesDownloaded = 0L,
-                        totalBytes = initialExpectedTotal,
-                        speedBytesPerSec = 0L,
-                        streamStage = StreamStage.NONE
-                    )
-                    FluxGetDownloadManager.publish(item)
-                },
-                onProgress = { progress ->
-                    val now = SystemClock.elapsedRealtime()
-                    when (progress) {
-                        is YtDlpProgress.Preparing -> {
-                            item = item.copy(status = DownloadStatus.CONNECTING, streamStage = StreamStage.NONE)
-                            FluxGetDownloadManager.publish(item)
+            val result = coroutineScope {
+                val diskPoller = launch(Dispatchers.IO) {
+                    var lastSampleBytes = measureStagingBytes(stagingDir)
+                    var lastSampleMs = SystemClock.elapsedRealtime()
+                    var lastGrowthMs = lastSampleMs
+                    var smoothedSpeed = 0L
+                    while (isActive) {
+                        delay(DISK_POLL_INTERVAL_MS)
+                        val now = SystemClock.elapsedRealtime()
+                        val shouldReset = synchronized(stateLock) {
+                            if (resetBaseline) {
+                                resetBaseline = false
+                                true
+                            } else {
+                                false
+                            }
                         }
-                        is YtDlpProgress.StreamStarted -> {
-                            tracker.onStreamStarted(progress.destinationPath)
+                        if (shouldReset) {
+                            lastSampleBytes = measureStagingBytes(stagingDir)
+                            lastSampleMs = now
+                            lastGrowthMs = now
+                            smoothedSpeed = 0L
+                            continue
                         }
-                        is YtDlpProgress.StreamAlreadyDownloaded -> {
-                            tracker.onStreamAlreadyDownloaded(progress.destinationPath)
+                        if (synchronized(stateLock) { postProcessing }) continue
+                        val currentBytes = measureStagingBytes(stagingDir)
+                        val dtMs = (now - lastSampleMs).coerceAtLeast(1L)
+                        val grew = currentBytes > lastSampleBytes
+                        if (grew) {
+                            val instSpeed = ((currentBytes - lastSampleBytes) * 1000L) / dtMs
+                            smoothedSpeed = if (smoothedSpeed <= 0L) instSpeed else (smoothedSpeed * 6L + instSpeed * 4L) / 10L
+                            lastGrowthMs = now
+                        } else if (now - lastGrowthMs > DISK_SPEED_IDLE_MS) {
+                            smoothedSpeed = 0L
                         }
-                        is YtDlpProgress.Downloading -> {
-                            val (downloaded, total, streamIdx) = tracker.onProgress(progress)
-                            if (now - lastPublishMs < PROGRESS_PUBLISH_INTERVAL_MS && progress.percent < 100f) {
-                                return@download
+                        lastSampleBytes = currentBytes
+                        lastSampleMs = now
+
+                        if (currentBytes <= 0L) continue
+
+                        val toPublish = synchronized(stateLock) {
+                            if (postProcessing) return@synchronized null
+                            val (downloaded, total, streamIdx) = tracker.onDiskBytes(currentBytes)
+                            val wasConnecting = item.status == DownloadStatus.CONNECTING
+                            val bytesAdvanced = downloaded > item.bytesDownloaded
+                            val parserStale = now - lastParserSpeedAt > PARSER_SPEED_STALE_MS
+                            if (!wasConnecting && !bytesAdvanced && !parserStale) {
+                                return@synchronized null
+                            }
+                            if (!wasConnecting && now - lastPublishMs < PROGRESS_PUBLISH_INTERVAL_MS) {
+                                return@synchronized null
                             }
                             lastPublishMs = now
                             val stage = when {
@@ -188,37 +258,131 @@ internal object YtDlpDownloadJob {
                                 streamIdx >= 2 -> StreamStage.AUDIO
                                 else -> StreamStage.VIDEO
                             }
+                            val effectiveSpeed = if (parserStale) smoothedSpeed else item.speedBytesPerSec
                             item = item.copy(
                                 status = DownloadStatus.DOWNLOADING,
                                 bytesDownloaded = downloaded,
                                 totalBytes = total,
-                                speedBytesPerSec = progress.speedBytesPerSec ?: item.speedBytesPerSec,
+                                speedBytesPerSec = effectiveSpeed,
                                 streamStage = stage
                             )
-                            FluxGetDownloadManager.publish(item)
-                            DownloadNotificationHelper.showProgressNotificationThrottled(context, item)
+                            item
                         }
-                        is YtDlpProgress.Merging -> {
-                            item = item.copy(
-                                status = DownloadStatus.MUXING,
-                                streamStage = StreamStage.MERGING,
-                                speedBytesPerSec = 0L
-                            )
-                            FluxGetDownloadManager.publish(item)
-                            DownloadNotificationHelper.showProgressNotificationThrottled(context, item)
-                        }
-                        is YtDlpProgress.ExtractingAudio -> {
-                            item = item.copy(
-                                status = DownloadStatus.CONVERTING,
-                                streamStage = StreamStage.AUDIO,
-                                speedBytesPerSec = 0L
-                            )
-                            FluxGetDownloadManager.publish(item)
-                            DownloadNotificationHelper.showProgressNotificationThrottled(context, item)
+                        if (toPublish != null) {
+                            FluxGetDownloadManager.publish(toPublish)
+                            DownloadNotificationHelper.showProgressNotificationThrottled(context, toPublish)
                         }
                     }
                 }
-            )
+                try {
+                    YtDlpEngine.download(
+                        context = context,
+                        downloadId = item.id,
+                        sourceUrl = source.sourceUrl,
+                        formatSelector = source.formatSelector,
+                        outputDir = stagingDir,
+                        baseNameWithoutExt = baseName,
+                        targetExtension = ext,
+                        extractAudioFormat = source.extractAudioFormat,
+                        onResetProgress = {
+                            val resetItem = synchronized(stateLock) {
+                                resetBaseline = true
+                                tracker.reset()
+                                postProcessing = false
+                                lastParserSpeedAt = 0L
+                                item = item.copy(
+                                    status = DownloadStatus.CONNECTING,
+                                    bytesDownloaded = 0L,
+                                    totalBytes = initialExpectedTotal,
+                                    speedBytesPerSec = 0L,
+                                    streamStage = StreamStage.NONE
+                                )
+                                item
+                            }
+                            FluxGetDownloadManager.publish(resetItem)
+                        },
+                        onProgress = { progress ->
+                            val now = SystemClock.elapsedRealtime()
+                            when (progress) {
+                                is YtDlpProgress.Preparing -> {
+                                    val prepItem = synchronized(stateLock) {
+                                        postProcessing = false
+                                        item = item.copy(status = DownloadStatus.CONNECTING, streamStage = StreamStage.NONE)
+                                        item
+                                    }
+                                    FluxGetDownloadManager.publish(prepItem)
+                                }
+                                is YtDlpProgress.StreamStarted -> {
+                                    tracker.onStreamStarted(progress.destinationPath)
+                                }
+                                is YtDlpProgress.StreamAlreadyDownloaded -> {
+                                    tracker.onStreamAlreadyDownloaded(progress.destinationPath)
+                                }
+                                is YtDlpProgress.Downloading -> {
+                                    val toPublish = synchronized(stateLock) {
+                                        if (postProcessing) return@synchronized null
+                                        val (downloaded, total, streamIdx) = tracker.onProgress(progress)
+                                        val speed = progress.speedBytesPerSec
+                                        if (speed != null && speed >= 0L) {
+                                            lastParserSpeedAt = now
+                                        }
+                                        val wasConnecting = item.status == DownloadStatus.CONNECTING
+                                        if (!wasConnecting && now - lastPublishMs < PROGRESS_PUBLISH_INTERVAL_MS && progress.percent < 100f) {
+                                            return@synchronized null
+                                        }
+                                        lastPublishMs = now
+                                        val stage = when {
+                                            source.isAudioOnly -> StreamStage.AUDIO
+                                            streamIdx >= 2 -> StreamStage.AUDIO
+                                            else -> StreamStage.VIDEO
+                                        }
+                                        item = item.copy(
+                                            status = DownloadStatus.DOWNLOADING,
+                                            bytesDownloaded = downloaded,
+                                            totalBytes = total,
+                                            speedBytesPerSec = speed ?: item.speedBytesPerSec,
+                                            streamStage = stage
+                                        )
+                                        item
+                                    }
+                                    if (toPublish != null) {
+                                        FluxGetDownloadManager.publish(toPublish)
+                                        DownloadNotificationHelper.showProgressNotificationThrottled(context, toPublish)
+                                    }
+                                }
+                                is YtDlpProgress.Merging -> {
+                                    val mergingItem = synchronized(stateLock) {
+                                        postProcessing = true
+                                        item = item.copy(
+                                            status = DownloadStatus.MUXING,
+                                            streamStage = StreamStage.MERGING,
+                                            speedBytesPerSec = 0L
+                                        )
+                                        item
+                                    }
+                                    FluxGetDownloadManager.publish(mergingItem)
+                                    DownloadNotificationHelper.showProgressNotificationThrottled(context, mergingItem)
+                                }
+                                is YtDlpProgress.ExtractingAudio -> {
+                                    val extractingItem = synchronized(stateLock) {
+                                        postProcessing = true
+                                        item = item.copy(
+                                            status = DownloadStatus.CONVERTING,
+                                            streamStage = StreamStage.AUDIO,
+                                            speedBytesPerSec = 0L
+                                        )
+                                        item
+                                    }
+                                    FluxGetDownloadManager.publish(extractingItem)
+                                    DownloadNotificationHelper.showProgressNotificationThrottled(context, extractingItem)
+                                }
+                            }
+                        }
+                    )
+                } finally {
+                    diskPoller.cancel()
+                }
+            }
 
             if (DownloadLifecycle.isStopping(item.id)) {
                 keepStagingForResume = true
