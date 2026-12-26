@@ -39,7 +39,7 @@
     <string name="ytdlp_engine_dialog_title">Video Engine (yt-dlp)</string>
     <string name="ytdlp_engine_version_label">Installed version</string>
     <string name="ytdlp_engine_version_unknown">Not initialized</string>
-    <string name="ytdlp_engine_update_summary">Keep yt-dlp up to date for YouTube and Facebook</string>
+    <string name="ytdlp_engine_update_summary">Keep yt-dlp up to date for YouTube downloads</string>
     <string name="ytdlp_engine_update_action">Update engine</string>
     <string name="ytdlp_engine_updating">Updating yt-dlp…</string>
     <string name="ytdlp_engine_update_done">Updated yt-dlp successfully (%1$s).</string>

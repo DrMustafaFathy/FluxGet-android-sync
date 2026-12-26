@@ -32,6 +32,24 @@ class YtDlpOutputParserTest {
     }
 
     @Test
+    fun parsesAria2cProgressAndStreamDestinations() {
+        val dest = YtDlpOutputParser.parseLine("[download] Destination: /tmp/yt_1.f137.mp4")
+        assertTrue(dest is YtDlpProgress.StreamStarted)
+        assertEquals("/tmp/yt_1.f137.mp4", (dest as YtDlpProgress.StreamStarted).destinationPath)
+
+        val done = YtDlpOutputParser.parseLine("[download] /tmp/yt_1.f137.mp4 has already been downloaded")
+        assertTrue(done is YtDlpProgress.StreamAlreadyDownloaded)
+
+        val aria = YtDlpOutputParser.parseLine("[#2089b0 12.4MiB/45.2MiB(27%) CN:8 DL:1.8MiB ETA:1m18s]")
+        assertTrue(aria is YtDlpProgress.Downloading)
+        val a = aria as YtDlpProgress.Downloading
+        assertEquals(27f, a.percent, 0.01f)
+        assertEquals(78L, a.etaSeconds)
+        assertTrue((a.totalBytes ?: 0L) > 45_000_000L)
+        assertTrue((a.speedBytesPerSec ?: 0L) > 1_800_000L)
+    }
+
+    @Test
     fun parsesMergingAndAudioExtractionPhases() {
         assertTrue(YtDlpOutputParser.parseLine("[Merger] Merging formats into \"video.mp4\"") is YtDlpProgress.Merging)
         assertTrue(YtDlpOutputParser.parseLine("[ExtractAudio] Destination: track.mp3") is YtDlpProgress.ExtractingAudio)

@@ -2,7 +2,6 @@ package com.fluxget.manager.downloads.ytdlp
 
 import android.content.Context
 import android.os.SystemClock
-import com.fluxget.manager.downloads.FluxGetDownloadManager
 import com.fluxget.manager.downloads.DownloadFileHelper
 import com.fluxget.manager.downloads.DownloadItem
 import com.fluxget.manager.downloads.DownloadLifecycle
@@ -11,6 +10,7 @@ import com.fluxget.manager.downloads.DownloadNotificationHelper
 import com.fluxget.manager.downloads.DownloadPlacement
 import com.fluxget.manager.downloads.DownloadStatus
 import com.fluxget.manager.downloads.DownloadWorker
+import com.fluxget.manager.downloads.FluxGetDownloadManager
 import com.fluxget.manager.downloads.StreamStage
 import com.fluxget.manager.downloads.withClockStarted
 import kotlinx.coroutines.CancellationException
@@ -19,9 +19,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * Executes a `yt-dlp` download inside FluxGet's existing download pipeline,
- * reusing `DownloadForegroundService`, `DownloadNotificationHelper`, `DownloadPlacement`,
- * `DownloadWorker.moveTempToSaf`, and `DownloadLifecycle`.
+ * Clean YouTube-only download job rebuilt from scratch.
+ * Uses a monotonic dual-stream progress tracker so `bytesDownloaded`, `totalBytes`,
+ * and percentage NEVER shrink or jump back to 0% when yt-dlp switches from video to audio.
  */
 internal object YtDlpDownloadJob {
 
@@ -30,9 +30,94 @@ internal object YtDlpDownloadJob {
     fun stagingDirFor(context: Context, id: Int): File =
         File(context.filesDir, "ytdlp_staging/ytdlp_$id")
 
+    private class StreamTracker(private val expectedTotalBytes: Long) {
+        private var completedBytes = 0L
+        private var activePath: String? = null
+        private var activeDownloaded = 0L
+        private var activeTotal = 0L
+        private var maxPublishedDownloaded = 0L
+        private var maxPublishedTotal = expectedTotalBytes.coerceAtLeast(0L)
+        private var streamIndex = 0
+
+        @Synchronized
+        fun reset() {
+            completedBytes = 0L
+            activePath = null
+            activeDownloaded = 0L
+            activeTotal = 0L
+            maxPublishedDownloaded = 0L
+            maxPublishedTotal = expectedTotalBytes.coerceAtLeast(0L)
+            streamIndex = 0
+        }
+
+        @Synchronized
+        fun onStreamStarted(path: String) {
+            if (activePath != null && activePath != path) {
+                finalizeCurrentStream()
+            }
+            activePath = path
+            activeDownloaded = 0L
+            activeTotal = 0L
+            streamIndex++
+        }
+
+        @Synchronized
+        fun onStreamAlreadyDownloaded(path: String) {
+            val fileSize = runCatching { File(path).length() }.getOrDefault(0L)
+            if (activePath == path) {
+                activeDownloaded = maxOf(activeDownloaded, fileSize)
+                activeTotal = maxOf(activeTotal, fileSize)
+                finalizeCurrentStream()
+            } else if (fileSize > 0L) {
+                completedBytes += fileSize
+            }
+        }
+
+        @Synchronized
+        fun onProgress(progress: YtDlpProgress.Downloading): Triple<Long, Long, Int> {
+            val reportedTotal = progress.totalBytes?.takeIf { it > 0L } ?: 0L
+            val reportedDownloaded = progress.downloadedBytes?.takeIf { it >= 0L } ?: 0L
+
+            if (reportedTotal > activeTotal) {
+                activeTotal = reportedTotal
+            }
+            if (reportedDownloaded > activeDownloaded) {
+                activeDownloaded = reportedDownloaded
+            } else if (reportedDownloaded == 0L && activeTotal > 0L && progress.percent > 0f) {
+                val est = ((activeTotal * progress.percent) / 100f).toLong()
+                if (est > activeDownloaded) activeDownloaded = est
+            }
+
+            val totalDownloaded = completedBytes + activeDownloaded
+            if (totalDownloaded > maxPublishedDownloaded) {
+                maxPublishedDownloaded = totalDownloaded
+            }
+
+            val knownSum = completedBytes + activeTotal
+            val bestTotal = maxOf(expectedTotalBytes.coerceAtLeast(0L), knownSum, maxPublishedDownloaded)
+            if (bestTotal > maxPublishedTotal) {
+                maxPublishedTotal = bestTotal
+            }
+
+            val finalTotal = if (maxPublishedTotal > 0L) maxPublishedTotal else -1L
+            return Triple(maxPublishedDownloaded, finalTotal, streamIndex)
+        }
+
+        private fun finalizeCurrentStream() {
+            val diskSize = activePath?.let { path ->
+                runCatching { File(path).length() }.getOrDefault(0L)
+            } ?: 0L
+            val finishedSize = maxOf(diskSize, activeTotal, activeDownloaded)
+            completedBytes += finishedSize
+            activePath = null
+            activeDownloaded = 0L
+            activeTotal = 0L
+        }
+    }
+
     suspend fun run(context: Context, initialItem: DownloadItem) {
         val source = initialItem.ytdlp ?: run {
-            DownloadLifecycle.fail(context, initialItem, "Missing yt-dlp metadata", scheduleRetry = false)
+            DownloadLifecycle.fail(context, initialItem, "Missing YouTube download metadata", scheduleRetry = false)
             return
         }
 
@@ -40,10 +125,13 @@ internal object YtDlpDownloadJob {
         val placement = DownloadPlacement.of(context, initialItem)
         val baseName = initialItem.filename.substringBeforeLast('.').ifBlank { "video_${initialItem.id}" }
         val ext = source.extension.ifBlank { "mp4" }
+        val initialExpectedTotal = source.estimatedBytes?.takeIf { it > 0L } ?: -1L
+        val tracker = StreamTracker(initialExpectedTotal)
 
         var item = initialItem.withClockStarted().copy(
             status = DownloadStatus.CONNECTING,
             resumable = true,
+            totalBytes = initialExpectedTotal,
             streamStage = StreamStage.NONE,
             errorMessage = null,
             speedBytesPerSec = 0L
@@ -65,10 +153,17 @@ internal object YtDlpDownloadJob {
                 baseNameWithoutExt = baseName,
                 targetExtension = ext,
                 extractAudioFormat = source.extractAudioFormat,
-                cookies = item.cookies.takeIf { it.isNotBlank() },
-                useBrowserCookies = item.cookies.isNotBlank(),
-                userAgent = item.userAgent,
-                referer = item.referer,
+                onResetProgress = {
+                    tracker.reset()
+                    item = item.copy(
+                        status = DownloadStatus.CONNECTING,
+                        bytesDownloaded = 0L,
+                        totalBytes = initialExpectedTotal,
+                        speedBytesPerSec = 0L,
+                        streamStage = StreamStage.NONE
+                    )
+                    FluxGetDownloadManager.publish(item)
+                },
                 onProgress = { progress ->
                     val now = SystemClock.elapsedRealtime()
                     when (progress) {
@@ -76,23 +171,29 @@ internal object YtDlpDownloadJob {
                             item = item.copy(status = DownloadStatus.CONNECTING, streamStage = StreamStage.NONE)
                             FluxGetDownloadManager.publish(item)
                         }
+                        is YtDlpProgress.StreamStarted -> {
+                            tracker.onStreamStarted(progress.destinationPath)
+                        }
+                        is YtDlpProgress.StreamAlreadyDownloaded -> {
+                            tracker.onStreamAlreadyDownloaded(progress.destinationPath)
+                        }
                         is YtDlpProgress.Downloading -> {
+                            val (downloaded, total, streamIdx) = tracker.onProgress(progress)
                             if (now - lastPublishMs < PROGRESS_PUBLISH_INTERVAL_MS && progress.percent < 100f) {
                                 return@download
                             }
                             lastPublishMs = now
-                            val knownTotal = progress.totalBytes?.takeIf { it > 0L }
-                                ?: item.totalBytes.takeIf { it > 0L }
-                                ?: source.estimatedBytes?.takeIf { it > 0L }
-                                ?: -1L
-                            val downloaded = progress.downloadedBytes?.takeIf { it >= 0L }
-                                ?: if (knownTotal > 0L) ((knownTotal * progress.percent) / 100f).toLong() else item.bytesDownloaded
+                            val stage = when {
+                                source.isAudioOnly -> StreamStage.AUDIO
+                                streamIdx >= 2 -> StreamStage.AUDIO
+                                else -> StreamStage.VIDEO
+                            }
                             item = item.copy(
                                 status = DownloadStatus.DOWNLOADING,
                                 bytesDownloaded = downloaded,
-                                totalBytes = knownTotal,
-                                speedBytesPerSec = progress.speedBytesPerSec ?: 0L,
-                                streamStage = StreamStage.VIDEO.takeIf { !source.isAudioOnly } ?: StreamStage.AUDIO
+                                totalBytes = total,
+                                speedBytesPerSec = progress.speedBytesPerSec ?: item.speedBytesPerSec,
+                                streamStage = stage
                             )
                             FluxGetDownloadManager.publish(item)
                             DownloadNotificationHelper.showProgressNotificationThrottled(context, item)
@@ -136,7 +237,7 @@ internal object YtDlpDownloadJob {
                     val msg = YtDlpEngine.localizeError(context, result.error)
                     val retryable = result.error.kind == YtDlpErrorKind.NETWORK
                     keepStagingForResume = retryable
-                    DownloadLog.w(item.id, "YTDLP") { "Download failed (${result.error.kind}): ${result.error.detail}" }
+                    DownloadLog.w(item.id, "YTDLP") { "YouTube download failed (${result.error.kind}): ${result.error.detail}" }
                     DownloadLifecycle.fail(context, item, msg, scheduleRetry = retryable)
                 }
                 is YtDlpDownloadResult.Success -> {
@@ -154,7 +255,7 @@ internal object YtDlpDownloadJob {
                 keepStagingForResume = true
                 DownloadLifecycle.settleStopped(context, item)
             } else {
-                DownloadLog.w(item.id, "YTDLP") { "Unexpected yt-dlp error: ${e.javaClass.simpleName}: ${e.message}" }
+                DownloadLog.w(item.id, "YTDLP") { "Unexpected error: ${e.javaClass.simpleName}: ${e.message}" }
                 DownloadLifecycle.fail(context, item, e.message ?: "yt-dlp error", scheduleRetry = false)
             }
         } finally {
@@ -203,11 +304,12 @@ internal object YtDlpDownloadJob {
         }
 
         runCatching { stagingDir.deleteRecursively() }
+        val finalSize = targetFile.length()
         val done = currentItem.copy(
             file = targetFile,
             filename = targetFile.name,
-            bytesDownloaded = targetFile.length(),
-            totalBytes = targetFile.length(),
+            bytesDownloaded = finalSize,
+            totalBytes = finalSize,
             speedBytesPerSec = 0L,
             streamStage = StreamStage.NONE
         )

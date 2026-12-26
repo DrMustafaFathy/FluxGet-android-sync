@@ -513,18 +513,23 @@ internal object DownloadNotificationHelper {
         )
 
         val downloadsPi = downloadsListPendingIntent(context)
-
         val appearance = appearance(context)
+        val title = truncateDownloadTitle(item.filename, maxChars = 32)
+        val finalSize = item.totalBytes.takeIf { it > 0L } ?: item.bytesDownloaded.takeIf { it > 0L }
+        val subtitle = buildList {
+            add(context.getString(R.string.download_notification_complete))
+            finalSize?.let { add(formatFileSize(it)) }
+        }.joinToString(" • ")
+
         val builder = NotificationCompat.Builder(
             context,
             if (appearance.notifQuietComplete) FluxGetDownloadManager.CHANNEL_ID else FluxGetDownloadManager.EVENT_CHANNEL_ID
         )
             .setSmallIcon(R.drawable.ic_notification_24)
-            .setLargeIcon(LiveDownloadCard.whiteBadgeBitmap(context))
-            .setContentTitle(item.filename)
-            .setContentText(context.getString(R.string.download_notification_complete))
+            .setContentTitle(title)
+            .setContentText(subtitle)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(false)
+            .setAutoCancel(true)
             .setOngoing(false)
             .setOnlyAlertOnce(true)
             .setContentIntent(downloadsPi)
@@ -545,17 +550,25 @@ internal object DownloadNotificationHelper {
             return
         }
         val downloadsPi = downloadsListPendingIntent(context)
-        NotificationCompat.Builder(context, FluxGetDownloadManager.EVENT_CHANNEL_ID)
+        val appearance = appearance(context)
+        val title = truncateDownloadTitle(item.filename, maxChars = 32)
+        val subtitle = buildList {
+            add(context.getString(R.string.download_notification_failed))
+            sourceHost(item)?.let { add(it) }
+        }.joinToString(" • ")
+
+        val builder = NotificationCompat.Builder(context, FluxGetDownloadManager.EVENT_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_24)
-            .setLargeIcon(LiveDownloadCard.whiteBadgeBitmap(context))
-            .setContentTitle(item.filename)
-            .setContentText(context.getString(R.string.download_notification_failed))
+            .setContentTitle(title)
+            .setContentText(subtitle)
             .setGroup(DOWNLOAD_GROUP_KEY)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(downloadsPi)
-            .build()
-            .let { notifyReplacing(nm, item, it) }
+        if (appearance.notifActions) {
+            builder.addAction(0, context.getString(R.string.downloads_action_retry), retryPendingIntent(context, item.id))
+        }
+        notifyReplacing(nm, item, builder.build())
     }
 
     fun showRetryingNotification(context: Context, item: DownloadItem) {
@@ -621,6 +634,16 @@ internal object DownloadNotificationHelper {
             context, id,
             Intent(context, DownloadActionReceiver::class.java).apply {
                 action = DownloadActionReceiver.ACTION_RESUME
+                putExtra(DownloadActionReceiver.EXTRA_ID, id)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+    private fun retryPendingIntent(context: Context, id: Int): PendingIntent =
+        PendingIntent.getBroadcast(
+            context, id xor 0x50000000,
+            Intent(context, DownloadActionReceiver::class.java).apply {
+                action = DownloadActionReceiver.ACTION_RETRY
                 putExtra(DownloadActionReceiver.EXTRA_ID, id)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE

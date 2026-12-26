@@ -39,7 +39,7 @@
     <string name="ytdlp_engine_dialog_title">محرّك الفيديو (yt-dlp)</string>
     <string name="ytdlp_engine_version_label">الإصدار المثبّت</string>
     <string name="ytdlp_engine_version_unknown">غير مهيّأ</string>
-    <string name="ytdlp_engine_update_summary">حافظ على تحديث yt-dlp لدعم يوتيوب وفيسبوك</string>
+    <string name="ytdlp_engine_update_summary">حافظ على تحديث yt-dlp لدعم تنزيلات يوتيوب</string>
     <string name="ytdlp_engine_update_action">تحديث المحرّك</string>
     <string name="ytdlp_engine_updating">جارٍ تحديث yt-dlp…</string>
     <string name="ytdlp_engine_update_done">تم تحديث yt-dlp بنجاح (%1$s).</string>

@@ -25,7 +25,6 @@ import com.fluxget.manager.downloads.DownloadFileHelper
 import com.fluxget.manager.downloads.DownloadsActivity
 import com.fluxget.manager.downloads.LibraryViewMode
 import com.fluxget.manager.downloads.resolveSpeedLimitBytesPerSec
-import com.fluxget.manager.downloads.ytdlp.MediaPlatform
 import com.fluxget.manager.downloads.ytdlp.YtDlpQualityPickerDialog
 import com.fluxget.manager.downloads.ytdlp.YtFbUrlMatcher
 import com.fluxget.manager.mediacapture.VideoPreviewActivity
@@ -108,9 +107,9 @@ class GrabberActivity : FluxGetActivity(), SnackbarHostActivity, ConfirmDialogHo
         uiState.viewMode = LibraryViewMode.fromKey(prefs[GrabberPrefs.VIEW_MODE])
 
         trackDownloadedUrls()
-        val initialYtFb = YtFbUrlMatcher.extract(uiState.url)
-        if (initialYtFb?.platform == MediaPlatform.YOUTUBE) {
-            ytDlpPickerUrl = initialYtFb.url
+        val initialYt = YtFbUrlMatcher.extractYouTube(uiState.url)
+        if (initialYt != null) {
+            ytDlpPickerUrl = initialYt.url
         } else {
             startScan()
         }

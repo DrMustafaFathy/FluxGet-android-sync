@@ -2,34 +2,33 @@ package com.fluxget.manager.downloads.ytdlp
 
 import java.net.URI
 import java.net.URLDecoder
-import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
 enum class MediaPlatform {
-    YOUTUBE,
-    FACEBOOK,
-    TIKTOK
+    YOUTUBE
 }
 
 data class MatchedMediaUrl(
     val url: String,
-    val platform: MediaPlatform,
+    val platform: MediaPlatform = MediaPlatform.YOUTUBE,
     val videoId: String? = null
 )
 
 /**
- * Pure-Kotlin matcher and canonicalizer for YouTube and Facebook video URLs.
- * Handles messy English/Arabic share text and strips YouTube playlist params
- * so downloads default to the single video (--no-playlist).
+ * YouTube-only URL matcher and canonicalizer for the `yt-dlp` engine.
+ * Strips playlist and tracking parameters so downloads always target the single video.
+ * Facebook, TikTok, and all other websites are handled strictly by browser Media Capture.
  */
 object YtFbUrlMatcher {
 
-    private val URL_REGEX = Regex("https?://[^\\s<>\"'\\u200E\\u200F\\u061C\\u202A-\\u202E\\u2066-\\u2069]+", RegexOption.IGNORE_CASE)
-    private val TRAILING_PUNCTUATION = setOf('.', ',', ';', ':', '!', '?', ')', ']', '}', '،', '؛', '؟', '»', '«', '”', '’', '"', '\'')
-
+    private val URL_REGEX = Regex(
+        "https?://[^\\s<>\"'\\u200E\\u200F\\u061C\\u202A-\\u202E\\u2066-\\u2069]+",
+        RegexOption.IGNORE_CASE
+    )
+    private val TRAILING_PUNCTUATION = setOf(
+        '.', ',', ';', ':', '!', '?', ')', ']', '}', '،', '؛', '؟', '»', '«', '”', '’', '"', '\''
+    )
     private val YOUTUBE_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
-    private val NUMERIC_ID_REGEX = Regex("^\\d{5,}$")
-    private val SHARE_TOKEN_REGEX = Regex("^[A-Za-z0-9_-]{4,}$")
 
     private val YOUTUBE_HOSTS = setOf(
         "youtube.com",
@@ -42,88 +41,21 @@ object YtFbUrlMatcher {
     )
     private val YOUTU_BE_HOSTS = setOf("youtu.be", "www.youtu.be")
 
-    private val FACEBOOK_HOSTS = setOf(
-        "facebook.com",
-        "www.facebook.com",
-        "m.facebook.com",
-        "mbasic.facebook.com",
-        "web.facebook.com",
-        "touch.facebook.com",
-        "fb.com",
-        "www.fb.com"
-    )
-    private val FB_WATCH_HOSTS = setOf("fb.watch", "www.fb.watch")
+    fun isSupported(rawText: String?): Boolean = extractYouTube(rawText) != null
 
-    private val TIKTOK_HOSTS = setOf("tiktok.com", "www.tiktok.com", "m.tiktok.com")
-    private val TIKTOK_SHORT_HOSTS = setOf("vm.tiktok.com", "vt.tiktok.com")
+    fun extract(rawText: String?): MatchedMediaUrl? = extractYouTube(rawText)
 
-    private val STRIP_YOUTUBE_PARAMS = setOf(
-        "list",
-        "index",
-        "start_radio",
-        "pp",
-        "feature",
-        "si",
-        "ab_channel",
-        "playnext",
-        "continue",
-        "shuffle"
-    )
-
-    private val STRIP_FACEBOOK_PARAMS = setOf(
-        "rdid",
-        "share_url",
-        "mibextid",
-        "sfnsn",
-        "ref",
-        "refid",
-        "fbclid",
-        "__tn__",
-        "notif_id",
-        "notif_t"
-    )
-
-    private val STRIP_TIKTOK_PARAMS = setOf(
-        "is_from_webapp",
-        "sender_device",
-        "sender_web_id",
-        "web_id",
-        "_r",
-        "_t",
-        "lang",
-        "share_app_id",
-        "share_link_id",
-        "tt_from",
-        "u_code",
-        "checksum",
-        "sec_uid",
-        "social_sharing"
-    )
-
-    fun isSupported(rawText: String?): Boolean = extract(rawText) != null
-
-    fun extract(rawText: String?): MatchedMediaUrl? {
+    fun extractYouTube(rawText: String?): MatchedMediaUrl? {
         if (rawText.isNullOrBlank()) return null
-        val cleanedText = stripBidiControls(rawText)
-        val matches = URL_REGEX.findAll(cleanedText)
-        for (match in matches) {
+        val cleaned = stripBidiControls(rawText)
+        for (match in URL_REGEX.findAll(cleaned)) {
             val candidate = trimTrailingPunctuation(match.value)
-            parseCandidate(candidate)?.let { return it }
+            parseYouTubeCandidate(candidate)?.let { return it }
         }
         return null
     }
 
-    /**
-     * Matches only platforms routed through yt-dlp (YouTube).
-     * Facebook and TikTok are handled via browser Media Capture.
-     */
-    fun extractYouTube(rawText: String?): MatchedMediaUrl? =
-        extract(rawText)?.takeIf { it.platform == MediaPlatform.YOUTUBE }
-
-    fun extractFacebookOrTikTok(rawText: String?): MatchedMediaUrl? =
-        extract(rawText)?.takeIf { it.platform == MediaPlatform.FACEBOOK || it.platform == MediaPlatform.TIKTOK }
-
-    private fun parseCandidate(candidate: String): MatchedMediaUrl? {
+    private fun parseYouTubeCandidate(candidate: String): MatchedMediaUrl? {
         val uri = try {
             URI(candidate)
         } catch (_: Exception) {
@@ -132,221 +64,34 @@ object YtFbUrlMatcher {
         val scheme = uri.scheme?.lowercase() ?: return null
         if (scheme != "http" && scheme != "https") return null
         val host = uri.host?.lowercase()?.trimEnd('.') ?: return null
-        val rawPath = uri.rawPath.orEmpty()
-        val segments = rawPath.split('/').filter { it.isNotEmpty() }
+        val segments = uri.rawPath.orEmpty().split('/').filter { it.isNotEmpty() }
         val params = parseQueryParams(uri.rawQuery)
 
-        return when {
-            host in YOUTU_BE_HOSTS -> parseYoutuBe(segments)
-            host in YOUTUBE_HOSTS || host.endsWith(".youtube.com") -> parseYouTube(host, segments, params)
-            host in FB_WATCH_HOSTS -> parseFbWatch(segments)
-            host in FACEBOOK_HOSTS || host.endsWith(".facebook.com") -> parseFacebook(segments, params)
-            host in TIKTOK_SHORT_HOSTS -> parseTikTokShort(host, segments)
-            host in TIKTOK_HOSTS || host.endsWith(".tiktok.com") -> parseTikTok(segments)
-            else -> null
+        if (host in YOUTU_BE_HOSTS) {
+            val id = segments.firstOrNull()?.takeIf { YOUTUBE_ID_REGEX.matches(it) } ?: return null
+            return MatchedMediaUrl(url = "https://www.youtube.com/watch?v=$id", videoId = id)
         }
-    }
 
-    private fun parseYoutuBe(segments: List<String>): MatchedMediaUrl? {
-        val id = segments.firstOrNull()?.takeIf { YOUTUBE_ID_REGEX.matches(it) } ?: return null
-        return MatchedMediaUrl(
-            url = "https://www.youtube.com/watch?v=$id",
-            platform = MediaPlatform.YOUTUBE,
-            videoId = id
-        )
-    }
-
-    private fun parseYouTube(
-        host: String,
-        segments: List<String>,
-        params: Map<String, String>
-    ): MatchedMediaUrl? {
+        if (host !in YOUTUBE_HOSTS && !host.endsWith(".youtube.com")) return null
         if (segments.isEmpty()) return null
-        val first = segments[0].lowercase()
-        when (first) {
+
+        return when (segments[0].lowercase()) {
             "watch" -> {
                 val id = params["v"]?.takeIf { YOUTUBE_ID_REGEX.matches(it) } ?: return null
                 val baseHost = if (host == "music.youtube.com") "https://music.youtube.com" else "https://www.youtube.com"
-                return MatchedMediaUrl(
-                    url = "$baseHost/watch?v=$id",
-                    platform = MediaPlatform.YOUTUBE,
-                    videoId = id
-                )
+                MatchedMediaUrl(url = "$baseHost/watch?v=$id", videoId = id)
             }
             "shorts", "live", "embed", "v" -> {
                 val id = segments.getOrNull(1)?.takeIf { YOUTUBE_ID_REGEX.matches(it) } ?: return null
-                val canonical = when (first) {
+                val canonical = when (segments[0].lowercase()) {
                     "shorts" -> "https://www.youtube.com/shorts/$id"
                     "live" -> "https://www.youtube.com/live/$id"
                     else -> "https://www.youtube.com/watch?v=$id"
                 }
-                return MatchedMediaUrl(
-                    url = canonical,
-                    platform = MediaPlatform.YOUTUBE,
-                    videoId = id
-                )
+                MatchedMediaUrl(url = canonical, videoId = id)
             }
-            else -> return null
+            else -> null
         }
-    }
-
-    private fun parseFbWatch(segments: List<String>): MatchedMediaUrl? {
-        val token = segments.firstOrNull()?.takeIf { SHARE_TOKEN_REGEX.matches(it) } ?: return null
-        return MatchedMediaUrl(
-            url = "https://fb.watch/$token/",
-            platform = MediaPlatform.FACEBOOK,
-            videoId = token
-        )
-    }
-
-    private fun parseFacebook(
-        segments: List<String>,
-        params: Map<String, String>
-    ): MatchedMediaUrl? {
-        if (segments.isEmpty()) return null
-        val lower = segments.map { it.lowercase() }
-        val first = lower[0]
-
-        // facebook.com/watch/?v=123456 or /watch/live/?v=...
-        if (first == "watch") {
-            val v = params["v"]?.takeIf { NUMERIC_ID_REGEX.matches(it) } ?: return null
-            return MatchedMediaUrl(
-                url = "https://www.facebook.com/watch/?v=$v",
-                platform = MediaPlatform.FACEBOOK,
-                videoId = v
-            )
-        }
-
-        // facebook.com/video.php?v=123456
-        if (first == "video.php") {
-            val v = params["v"]?.takeIf { NUMERIC_ID_REGEX.matches(it) } ?: return null
-            return MatchedMediaUrl(
-                url = "https://www.facebook.com/watch/?v=$v",
-                platform = MediaPlatform.FACEBOOK,
-                videoId = v
-            )
-        }
-
-        // facebook.com/reel/<id> or /reels/<id>
-        if ((first == "reel" || first == "reels") && segments.size >= 2) {
-            val id = segments[1].takeIf { NUMERIC_ID_REGEX.matches(it) || SHARE_TOKEN_REGEX.matches(it) } ?: return null
-            return MatchedMediaUrl(
-                url = "https://www.facebook.com/reel/$id",
-                platform = MediaPlatform.FACEBOOK,
-                videoId = id
-            )
-        }
-
-        // facebook.com/share/v/<token>, /share/r/<token>, /share/<token>
-        if (first == "share") {
-            if (segments.size >= 3 && (lower[1] == "v" || lower[1] == "r")) {
-                val token = segments[2].takeIf { SHARE_TOKEN_REGEX.matches(it) } ?: return null
-                return MatchedMediaUrl(
-                    url = "https://www.facebook.com/share/${lower[1]}/$token/",
-                    platform = MediaPlatform.FACEBOOK,
-                    videoId = token
-                )
-            }
-            if (segments.size == 2) {
-                val token = segments[1].takeIf { SHARE_TOKEN_REGEX.matches(it) } ?: return null
-                return MatchedMediaUrl(
-                    url = "https://www.facebook.com/share/$token/",
-                    platform = MediaPlatform.FACEBOOK,
-                    videoId = token
-                )
-            }
-            return null
-        }
-
-        // facebook.com/videos/<id> or facebook.com/<user>/videos/<id> or /<user>/videos/<slug>/<id>
-        val videosIdx = lower.indexOf("videos")
-        if (videosIdx >= 0 && videosIdx + 1 < segments.size) {
-            val numericId = segments.subList(videosIdx + 1, segments.size)
-                .lastOrNull { NUMERIC_ID_REGEX.matches(it) }
-                ?: return null
-            val pathJoined = segments.joinToString("/")
-            return MatchedMediaUrl(
-                url = "https://www.facebook.com/$pathJoined",
-                platform = MediaPlatform.FACEBOOK,
-                videoId = numericId
-            )
-        }
-
-        // facebook.com/story.php?story_fbid=...&id=...
-        if (first == "story.php" || first == "permalink.php") {
-            val storyId = params["story_fbid"]?.takeIf { it.isNotBlank() } ?: return null
-            val filtered = params.filterKeys { it.lowercase() !in STRIP_FACEBOOK_PARAMS }
-            val query = filtered.entries.joinToString("&") { (k, v) -> "${encode(k)}=${encode(v)}" }
-            return MatchedMediaUrl(
-                url = "https://www.facebook.com/$first?$query",
-                platform = MediaPlatform.FACEBOOK,
-                videoId = storyId
-            )
-        }
-
-        // Check leftover ?v=<numericId> only on known safe paths is not desired (avoid false positives)
-        return null
-    }
-
-    private fun parseTikTokShort(host: String, segments: List<String>): MatchedMediaUrl? {
-        val code = segments.firstOrNull()?.takeIf { SHARE_TOKEN_REGEX.matches(it) } ?: return null
-        return MatchedMediaUrl(
-            url = "https://$host/$code/",
-            platform = MediaPlatform.TIKTOK,
-            videoId = code
-        )
-    }
-
-    private fun parseTikTok(segments: List<String>): MatchedMediaUrl? {
-        if (segments.isEmpty()) return null
-        val lower = segments.map { it.lowercase() }
-        // tiktok.com/t/<code>
-        if (lower[0] == "t" && segments.size >= 2) {
-            val code = segments[1].takeIf { SHARE_TOKEN_REGEX.matches(it) } ?: return null
-            return MatchedMediaUrl(
-                url = "https://www.tiktok.com/t/$code/",
-                platform = MediaPlatform.TIKTOK,
-                videoId = code
-            )
-        }
-        // tiktok.com/@user/video/<id>
-        val videoIdx = lower.indexOf("video")
-        if (videoIdx >= 0 && videoIdx + 1 < segments.size) {
-            val id = segments[videoIdx + 1].takeIf { NUMERIC_ID_REGEX.matches(it) } ?: return null
-            val handle = if (videoIdx >= 1 && segments[videoIdx - 1].startsWith("@")) segments[videoIdx - 1] else "@_"
-            return MatchedMediaUrl(
-                url = "https://www.tiktok.com/$handle/video/$id",
-                platform = MediaPlatform.TIKTOK,
-                videoId = id
-            )
-        }
-        // m.tiktok.com/v/<id>.html or tiktok.com/v/<id>
-        if (lower[0] == "v" && segments.size >= 2) {
-            val id = segments[1].removeSuffix(".html").takeIf { NUMERIC_ID_REGEX.matches(it) } ?: return null
-            return MatchedMediaUrl(
-                url = "https://www.tiktok.com/@_/video/$id",
-                platform = MediaPlatform.TIKTOK,
-                videoId = id
-            )
-        }
-        return null
-    }
-
-    fun stripTrackingParams(url: String, platform: MediaPlatform): String {
-        val uri = try {
-            URI(url)
-        } catch (_: Exception) {
-            return url
-        }
-        val query = uri.rawQuery ?: return url
-        val strip = when (platform) {
-            MediaPlatform.YOUTUBE -> STRIP_YOUTUBE_PARAMS
-            MediaPlatform.FACEBOOK -> STRIP_FACEBOOK_PARAMS
-            MediaPlatform.TIKTOK -> STRIP_TIKTOK_PARAMS
-        }
-        val kept = parseQueryParams(query).filterKeys { it.lowercase() !in strip }
-        val newQuery = if (kept.isEmpty()) null else kept.entries.joinToString("&") { (k, v) -> "${encode(k)}=${encode(v)}" }
-        return URI(uri.scheme, uri.authority, uri.path, newQuery, null).toString()
     }
 
     private fun parseQueryParams(rawQuery: String?): Map<String, String> {
@@ -364,9 +109,7 @@ object YtFbUrlMatcher {
 
     private fun trimTrailingPunctuation(raw: String): String {
         var end = raw.length
-        while (end > 0 && raw[end - 1] in TRAILING_PUNCTUATION) {
-            end--
-        }
+        while (end > 0 && raw[end - 1] in TRAILING_PUNCTUATION) end--
         return raw.substring(0, end)
     }
 
@@ -381,12 +124,6 @@ object YtFbUrlMatcher {
 
     private fun decode(s: String): String = try {
         URLDecoder.decode(s, StandardCharsets.UTF_8.name())
-    } catch (_: Exception) {
-        s
-    }
-
-    private fun encode(s: String): String = try {
-        URLEncoder.encode(s, StandardCharsets.UTF_8.name())
     } catch (_: Exception) {
         s
     }

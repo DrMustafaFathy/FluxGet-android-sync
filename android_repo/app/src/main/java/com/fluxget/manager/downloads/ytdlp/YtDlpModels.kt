@@ -16,7 +16,7 @@ data class YtDlpFormatOption(
 data class YtDlpMediaInfo(
     val sourceUrl: String,
     val canonicalUrl: String,
-    val platform: MediaPlatform,
+    val platform: MediaPlatform = MediaPlatform.YOUTUBE,
     val videoId: String?,
     val title: String,
     val uploader: String?,
@@ -47,6 +47,8 @@ data class YtDlpError(
 
 sealed class YtDlpProgress {
     data object Preparing : YtDlpProgress()
+    data class StreamStarted(val destinationPath: String) : YtDlpProgress()
+    data class StreamAlreadyDownloaded(val destinationPath: String) : YtDlpProgress()
     data class Downloading(
         val percent: Float,
         val downloadedBytes: Long?,
@@ -60,7 +62,7 @@ sealed class YtDlpProgress {
 
 data class YtDlpSource(
     val sourceUrl: String,
-    val platform: String,
+    val platform: String = MediaPlatform.YOUTUBE.name,
     val videoId: String?,
     val formatId: String,
     val formatSelector: String,
@@ -99,7 +101,7 @@ data class YtDlpSource(
             val formatSelector = o.optString("formatSelector").takeIf { it.isNotBlank() } ?: return null
             return YtDlpSource(
                 sourceUrl = sourceUrl,
-                platform = o.optString("platform", MediaPlatform.YOUTUBE.name),
+                platform = MediaPlatform.YOUTUBE.name,
                 videoId = o.optStringOrNull("videoId"),
                 formatId = o.optString("formatId", "best"),
                 formatSelector = formatSelector,

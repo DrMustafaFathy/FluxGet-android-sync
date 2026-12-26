@@ -10,8 +10,9 @@ sealed class YtDlpParseResult {
 }
 
 /**
- * Builds dynamic quality/audio options from real `yt-dlp --dump-json` output.
- * Excludes DRM-protected streams and rejects live-only broadcasts.
+ * Clean YouTube-only format builder.
+ * Prefers reliable MP4 (H.264/AVC) + M4A (AAC) pairs for fast Android playback/merging
+ * and computes accurate combined sizes (`filesize` > `filesize_approx` > bitrate × duration).
  */
 object FormatBuilder {
 
@@ -22,9 +23,8 @@ object FormatBuilder {
         val ext: String,
         val vcodec: String,
         val acodec: String,
-        val width: Int?,
+        val protocol: String,
         val height: Int?,
-        val fps: Double?,
         val tbr: Double?,
         val abr: Double?,
         val vbr: Double?,
@@ -37,7 +37,9 @@ object FormatBuilder {
         val isVideoOnly: Boolean get() = hasVideo && !hasAudio
         val isAudioOnly: Boolean get() = hasAudio && !hasVideo
         val isMuxed: Boolean get() = hasVideo && hasAudio
-        val isStoryboard: Boolean get() = ext.equals("mhtml", true) || formatId.startsWith("sb", true)
+        val isAvc: Boolean get() = vcodec.startsWith("avc")
+        val isM4a: Boolean get() = ext == "m4a" || acodec.startsWith("mp4a")
+        val isStoryboard: Boolean get() = ext == "mhtml" || formatId.startsWith("sb", true)
     }
 
     fun parse(
@@ -73,32 +75,35 @@ object FormatBuilder {
         val thumbnailUrl = pickThumbnail(root)
 
         val formatsJson = root.optJSONArray("formats") ?: JSONArray()
-        val allFormats = ArrayList<RawFormat>(formatsJson.length())
+        val usableFormats = ArrayList<RawFormat>(formatsJson.length())
         var sawDrm = false
 
         for (i in 0 until formatsJson.length()) {
             val f = formatsJson.optJSONObject(i) ?: continue
             val hasDrm = parseHasDrm(f)
-            if (hasDrm) sawDrm = true
+            if (hasDrm) {
+                sawDrm = true
+                continue
+            }
             val raw = RawFormat(
                 formatId = f.optString("format_id", ""),
                 ext = f.optString("ext", "").lowercase(),
                 vcodec = f.optString("vcodec", "none").lowercase(),
                 acodec = f.optString("acodec", "none").lowercase(),
-                width = f.optIntOrNull("width"),
+                protocol = f.optString("protocol", "").lowercase(),
                 height = f.optIntOrNull("height"),
-                fps = f.optDoubleOrNull("fps"),
                 tbr = f.optDoubleOrNull("tbr"),
                 abr = f.optDoubleOrNull("abr"),
                 vbr = f.optDoubleOrNull("vbr"),
                 filesize = f.optLongOrNull("filesize"),
                 filesizeApprox = f.optLongOrNull("filesize_approx"),
-                hasDrm = hasDrm
+                hasDrm = false
             )
-            if (!raw.isStoryboard) allFormats.add(raw)
+            if (!raw.isStoryboard && (raw.hasVideo || raw.hasAudio)) {
+                usableFormats.add(raw)
+            }
         }
 
-        val usableFormats = allFormats.filter { !it.hasDrm && (it.hasVideo || it.hasAudio) }
         if (usableFormats.isEmpty()) {
             return if (sawDrm) {
                 YtDlpParseResult.Failure(YtDlpError(YtDlpErrorKind.DRM_PROTECTED, "DRM-protected media"))
@@ -114,79 +119,59 @@ object FormatBuilder {
         val options = mutableListOf<YtDlpFormatOption>()
 
         if (videoFormats.isNotEmpty() || usableFormats.any { it.hasVideo }) {
-            val bestVideo = pickBestVideo(videoFormats.ifEmpty { usableFormats.filter { it.hasVideo } }, durationSeconds)
+            val pool = videoFormats.ifEmpty { usableFormats.filter { it.hasVideo } }
+            val bestHeight = pool.mapNotNull { it.height }.maxOrNull()
+            val bestPool = if (bestHeight != null) pool.filter { it.height == bestHeight } else pool
+            val bestVideo = pickBestVideo(bestPool, durationSeconds)
             val bestEstBytes = bestVideo?.let { v ->
                 val vBytes = estimateBytes(v, durationSeconds)
                 if (v.isMuxed) vBytes else combineBytes(vBytes, bestAudioBytes)
             }
-            val bestHeight = bestVideo?.height
+
             options.add(
                 YtDlpFormatOption(
                     id = "best",
                     label = if (bestHeight != null) "Best (${bestHeight}p)" else "Best",
                     height = bestHeight,
                     extension = "mp4",
-                    formatSelector = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
+                    formatSelector = buildVideoSelector(height = null),
                     isAudioOnly = false,
                     estimatedBytes = bestEstBytes
                 )
             )
 
-            // Present height tiers from 2160p down to 360p (only heights that actually exist, skipping bestHeight already shown as Best)
-            val presentHeights = videoFormats.mapNotNull { it.height }.toSet()
             for (target in STANDARD_HEIGHTS) {
                 if (target == bestHeight) continue
                 val matching = videoFormats.filter { it.height == target }
                 if (matching.isEmpty()) continue
                 val chosen = pickBestVideo(matching, durationSeconds) ?: continue
                 val vBytes = estimateBytes(chosen, durationSeconds)
-                val combinedBytes = if (chosen.isMuxed) vBytes else combineBytes(vBytes, bestAudioBytes)
+                val combined = if (chosen.isMuxed) vBytes else combineBytes(vBytes, bestAudioBytes)
                 options.add(
                     YtDlpFormatOption(
                         id = "${target}p",
                         label = "${target}p",
                         height = target,
                         extension = "mp4",
-                        formatSelector = "bestvideo[height=$target][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height=$target]+bestaudio/best[height=$target][ext=mp4]/best[height<=$target]/best",
+                        formatSelector = buildVideoSelector(height = target),
                         isAudioOnly = false,
-                        estimatedBytes = combinedBytes
+                        estimatedBytes = combined
                     )
                 )
             }
-
-            // If only sub-360p video exists (common on older FB clips), expose the highest exact height
-            if (presentHeights.none { it in STANDARD_HEIGHTS } && presentHeights.isNotEmpty()) {
-                val fallbackHeight = presentHeights.max()
-                val chosen = pickBestVideo(videoFormats.filter { it.height == fallbackHeight }, durationSeconds)
-                if (chosen != null && fallbackHeight != bestHeight) {
-                    val vBytes = estimateBytes(chosen, durationSeconds)
-                    val combinedBytes = if (chosen.isMuxed) vBytes else combineBytes(vBytes, bestAudioBytes)
-                    options.add(
-                        YtDlpFormatOption(
-                            id = "${fallbackHeight}p",
-                            label = "${fallbackHeight}p",
-                            height = fallbackHeight,
-                            extension = "mp4",
-                            formatSelector = "bestvideo[height=$fallbackHeight]+bestaudio/best[height<=$fallbackHeight]",
-                            isAudioOnly = false,
-                            estimatedBytes = combinedBytes
-                        )
-                    )
-                }
-            }
         }
 
-        // Audio-only options
         if (bestAudio != null || usableFormats.any { it.hasAudio }) {
-            val m4aAudio = usableFormats.filter { it.isAudioOnly && it.ext == "m4a" }
-                .maxByOrNull { it.abr ?: it.tbr ?: 0.0 } ?: bestAudio
+            val m4aAudio = usableFormats.filter { it.isAudioOnly && it.isM4a }
+                .maxWithOrNull(compareBy<RawFormat> { it.abr ?: it.tbr ?: 0.0 }.thenBy { estimateBytes(it, durationSeconds) ?: 0L })
+                ?: bestAudio
             options.add(
                 YtDlpFormatOption(
                     id = "audio_m4a",
                     label = "Audio (M4A)",
                     height = null,
                     extension = "m4a",
-                    formatSelector = "bestaudio[ext=m4a]/bestaudio/best",
+                    formatSelector = "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio/best",
                     isAudioOnly = true,
                     estimatedBytes = m4aAudio?.let { estimateBytes(it, durationSeconds) },
                     extractAudioFormat = null
@@ -216,7 +201,7 @@ object FormatBuilder {
             YtDlpMediaInfo(
                 sourceUrl = sourceUrl,
                 canonicalUrl = matched.url,
-                platform = matched.platform,
+                platform = MediaPlatform.YOUTUBE,
                 videoId = videoId,
                 title = title,
                 uploader = uploader,
@@ -228,11 +213,24 @@ object FormatBuilder {
         )
     }
 
+    private fun buildVideoSelector(height: Int?): String = if (height == null) {
+        "bestvideo[ext=mp4][vcodec^=avc]+bestaudio[ext=m4a]/" +
+            "bestvideo[ext=mp4]+bestaudio[ext=m4a]/" +
+            "bestvideo+bestaudio/" +
+            "best[ext=mp4]/best"
+    } else {
+        "bestvideo[height=$height][ext=mp4][vcodec^=avc]+bestaudio[ext=m4a]/" +
+            "bestvideo[height=$height][ext=mp4]+bestaudio[ext=m4a]/" +
+            "bestvideo[height<=$height][ext=mp4]+bestaudio[ext=m4a]/" +
+            "bestvideo[height<=$height]+bestaudio/" +
+            "best[height<=$height][ext=mp4]/best[height<=$height]/best"
+    }
+
     private fun pickBestAudio(formats: List<RawFormat>, durationSeconds: Long?): RawFormat? {
-        val audioOnly = formats.filter { it.isAudioOnly }
-        val pool = audioOnly.ifEmpty { formats.filter { it.hasAudio } }
+        val pool = formats.filter { it.isAudioOnly }.ifEmpty { formats.filter { it.hasAudio } }
         return pool.maxWithOrNull(
-            compareBy<RawFormat> { if (it.ext == "m4a") 1 else 0 }
+            compareBy<RawFormat> { if (it.isM4a) 1 else 0 }
+                .thenBy { if (it.filesize != null) 1 else 0 }
                 .thenBy { it.abr ?: it.tbr ?: 0.0 }
                 .thenBy { estimateBytes(it, durationSeconds) ?: 0L }
         )
@@ -240,8 +238,8 @@ object FormatBuilder {
 
     private fun pickBestVideo(formats: List<RawFormat>, durationSeconds: Long?): RawFormat? =
         formats.maxWithOrNull(
-            compareBy<RawFormat> { it.height ?: 0 }
-                .thenBy { if (it.ext == "mp4") 1 else 0 }
+            compareBy<RawFormat> { if (it.ext == "mp4" && it.isAvc) 2 else if (it.ext == "mp4") 1 else 0 }
+                .thenBy { if (it.filesize != null) 1 else 0 }
                 .thenBy { if (it.isVideoOnly) 1 else 0 }
                 .thenBy { it.vbr ?: it.tbr ?: 0.0 }
                 .thenBy { estimateBytes(it, durationSeconds) ?: 0L }
@@ -251,7 +249,11 @@ object FormatBuilder {
         format.filesize?.takeIf { it > 0L }?.let { return it }
         format.filesizeApprox?.takeIf { it > 0L }?.let { return it }
         if (durationSeconds != null && durationSeconds > 0L) {
-            val kbps = format.tbr ?: ((format.vbr ?: 0.0) + (format.abr ?: 0.0)).takeIf { it > 0.0 }
+            val kbps = when {
+                format.isVideoOnly -> format.vbr ?: format.tbr
+                format.isAudioOnly -> format.abr ?: format.tbr
+                else -> format.tbr ?: ((format.vbr ?: 0.0) + (format.abr ?: 0.0)).takeIf { it > 0.0 }
+            }
             if (kbps != null && kbps > 0.0) {
                 return ((kbps * 1000.0 / 8.0) * durationSeconds).roundToLong().takeIf { it > 0L }
             }
@@ -275,7 +277,7 @@ object FormatBuilder {
             val t = thumbs.optJSONObject(i) ?: continue
             val url = t.optString("url").trim()
             if (!url.startsWith("http://") && !url.startsWith("https://")) continue
-            val score = (t.optInt("width", 0)) * (t.optInt("height", 0)) + t.optInt("preference", 0)
+            val score = t.optInt("width", 0) * t.optInt("height", 0) + t.optInt("preference", 0)
             if (score >= bestScore) {
                 bestScore = score
                 bestUrl = url
@@ -285,21 +287,11 @@ object FormatBuilder {
     }
 
     private fun pickBestTitle(root: JSONObject, videoId: String?): String {
-        val candidates = listOf(
-            root.optString("title"),
-            root.optString("fulltitle"),
-            root.optString("alt_title")
-        )
+        val candidates = listOf(root.optString("title"), root.optString("fulltitle"), root.optString("alt_title"))
         for (raw in candidates) {
             cleanCandidateTitle(raw, videoId)?.let { return it }
         }
-        val description = root.optString("description")
-        if (description.isNotBlank()) {
-            for (line in description.lineSequence()) {
-                cleanCandidateTitle(line, videoId)?.let { return it }
-            }
-        }
-        return videoId?.takeIf { it.isNotBlank() } ?: "Video"
+        return videoId?.takeIf { it.isNotBlank() } ?: "YouTube Video"
     }
 
     private fun cleanCandidateTitle(raw: String?, videoId: String?): String? {
@@ -307,22 +299,17 @@ object FormatBuilder {
         val cleaned = raw.replace(Regex("\\s+"), " ").trim()
         if (cleaned.length < 2) return null
         if (videoId != null && cleaned.equals(videoId, ignoreCase = true)) return null
-        if (cleaned.all { it.isDigit() }) return null
         if (cleaned.startsWith("http://", true) || cleaned.startsWith("https://", true)) return null
         val lower = cleaned.lowercase()
-        if (lower in setOf("facebook", "fb", "watch", "reel", "reels", "video", "videos", "youtube", "shorts", "untitled")) {
-            return null
-        }
-        if (lower.startsWith("video by ")) return null
+        if (lower in setOf("youtube", "shorts", "video", "untitled")) return null
         return if (cleaned.length > 120) cleaned.take(120).trim() else cleaned
     }
 
     private fun parseHasDrm(obj: JSONObject): Boolean {
         if (!obj.has("has_drm") || obj.isNull("has_drm")) return false
-        val value = obj.opt("has_drm")
-        return when (value) {
-            is Boolean -> value
-            is String -> value.equals("true", true) || value.equals("maybe", true)
+        return when (val v = obj.opt("has_drm")) {
+            is Boolean -> v
+            is String -> v.equals("true", true) || v.equals("maybe", true)
             else -> false
         }
     }

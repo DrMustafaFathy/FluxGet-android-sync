@@ -2,7 +2,6 @@ package com.fluxget.manager.mediacapture
 
 import android.net.Uri
 import com.fluxget.manager.downloads.ytdlp.FilenameSanitizer
-import com.fluxget.manager.downloads.ytdlp.YtFbUrlMatcher
 import com.fluxget.manager.util.get
 import com.fluxget.manager.util.set
 
@@ -119,7 +118,7 @@ internal fun cleanVideoTitle(raw: String?): String? {
 
 internal fun extractVideoIdFallback(pageUrl: String?, mediaUrl: String?): String? {
     if (!pageUrl.isNullOrBlank()) {
-        YtFbUrlMatcher.extract(pageUrl)?.videoId?.takeIf { it.isNotBlank() }?.let { return it }
+        PageMediaIdentity.videoId(pageUrl)?.takeIf { it.isNotBlank() }?.let { return it }
         val uri = runCatching { Uri.parse(pageUrl) }.getOrNull()
         if (uri != null) {
             for (key in ID_QUERY_KEYS) {

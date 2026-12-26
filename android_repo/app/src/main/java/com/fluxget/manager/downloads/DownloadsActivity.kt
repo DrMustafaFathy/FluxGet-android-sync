@@ -60,6 +60,7 @@ import com.fluxget.manager.downloads.torrent.TorrentPreviewDialog
 import com.fluxget.manager.downloads.torrent.TorrentPreviewRequest
 import com.fluxget.manager.downloads.ytdlp.YtDlpQualityPickerDialog
 import com.fluxget.manager.downloads.ytdlp.YtFbUrlMatcher
+import com.fluxget.manager.mediacapture.PageMediaIdentity
 import com.fluxget.manager.setup.SetupActivity
 
 private val CLIPBOARD_LINK_REGEX = Regex("https?://[^\\s<>\"']+", RegexOption.IGNORE_CASE)
@@ -614,9 +615,9 @@ open class DownloadsActivity :FluxGetActivity(), OverlayHostActivity, SnackbarHo
             )
             return
         }
-        val matchedFbTt = YtFbUrlMatcher.extractFacebookOrTikTok(rawText)
-        if (matchedFbTt != null) {
-            openUrlInBrowser(matchedFbTt.url)
+        val fbTtUrl = PageMediaIdentity.extractFacebookOrTikTokUrl(rawText)
+        if (fbTtUrl != null) {
+            openUrlInBrowser(fbTtUrl)
             return
         }
         val url = rawText?.let { CLIPBOARD_LINK_REGEX.find(it)?.value?.trimEnd('.', ',', ';', ':', '!', '?') }
@@ -682,10 +683,10 @@ open class DownloadsActivity :FluxGetActivity(), OverlayHostActivity, SnackbarHo
         }
         val explicitYtDlp = intent.getStringExtra(EXTRA_YTDLP_URL)
         if (!explicitYtDlp.isNullOrBlank()) {
-            val matchedFbTt = YtFbUrlMatcher.extractFacebookOrTikTok(explicitYtDlp)
-            if (matchedFbTt != null) {
+            val fbTtUrl = PageMediaIdentity.extractFacebookOrTikTokUrl(explicitYtDlp)
+            if (fbTtUrl != null) {
                 intent.removeExtra(EXTRA_YTDLP_URL)
-                openUrlInBrowser(matchedFbTt.url)
+                openUrlInBrowser(fbTtUrl)
                 return
             }
             val matched = YtFbUrlMatcher.extractYouTube(explicitYtDlp)
@@ -718,9 +719,9 @@ open class DownloadsActivity :FluxGetActivity(), OverlayHostActivity, SnackbarHo
                 )
                 return
             }
-            val matchedFbTt = YtFbUrlMatcher.extractFacebookOrTikTok(sharedText)
-            if (matchedFbTt != null) {
-                openUrlInBrowser(matchedFbTt.url)
+            val fbTtUrl = PageMediaIdentity.extractFacebookOrTikTokUrl(sharedText)
+            if (fbTtUrl != null) {
+                openUrlInBrowser(fbTtUrl)
                 return
             }
         }
@@ -747,9 +748,9 @@ open class DownloadsActivity :FluxGetActivity(), OverlayHostActivity, SnackbarHo
             )
             return
         }
-        val matchedIncomingFbTt = YtFbUrlMatcher.extractFacebookOrTikTok(incoming.url)
-        if (matchedIncomingFbTt != null) {
-            openUrlInBrowser(matchedIncomingFbTt.url)
+        val incomingFbTtUrl = PageMediaIdentity.extractFacebookOrTikTokUrl(incoming.url)
+        if (incomingFbTtUrl != null) {
+            openUrlInBrowser(incomingFbTtUrl)
             return
         }
         uiState.manualDownloadPrefillUrl = incoming.url

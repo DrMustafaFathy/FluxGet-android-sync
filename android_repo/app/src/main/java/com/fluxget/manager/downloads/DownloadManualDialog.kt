@@ -47,6 +47,7 @@ import androidx.compose.ui.unit.sp
 import com.fluxget.manager.downloads.torrent.TorrentLinkParser
 import com.fluxget.manager.downloads.torrent.TorrentPreviewRequest
 import com.fluxget.manager.downloads.ytdlp.YtFbUrlMatcher
+import com.fluxget.manager.mediacapture.PageMediaIdentity
 import com.fluxget.manager.mediacapture.DetectedMedia
 import com.fluxget.manager.mediacapture.HlsSegmentEstimator
 import com.fluxget.manager.mediacapture.ManifestType
@@ -335,11 +336,11 @@ fun DownloadManualDialog(
             activity.uiState.manualDownloadDialogOpen = false
             return
         }
-        val matchedFbTt = YtFbUrlMatcher.extractFacebookOrTikTok(typed)
-        if (matchedFbTt != null) {
+        val fbTtUrl = PageMediaIdentity.extractFacebookOrTikTokUrl(typed)
+        if (fbTtUrl != null) {
             urlError = null
             activity.uiState.manualDownloadDialogOpen = false
-            activity.openUrlInBrowser(matchedFbTt.url)
+            activity.openUrlInBrowser(fbTtUrl)
             return
         }
         if (!URLUtil.isValidUrl(typed)) {
@@ -452,11 +453,11 @@ fun DownloadManualDialog(
             activity.uiState.manualDownloadDialogOpen = false
             return
         }
-        val matchedFbTt = YtFbUrlMatcher.extractFacebookOrTikTok(raw)
-        if (matchedFbTt != null) {
+        val fbTtUrl = PageMediaIdentity.extractFacebookOrTikTokUrl(raw)
+        if (fbTtUrl != null) {
             urlError = null
             activity.uiState.manualDownloadDialogOpen = false
-            activity.openUrlInBrowser(matchedFbTt.url)
+            activity.openUrlInBrowser(fbTtUrl)
             return
         }
         val extracted = activity.extractClipboardLink(raw)

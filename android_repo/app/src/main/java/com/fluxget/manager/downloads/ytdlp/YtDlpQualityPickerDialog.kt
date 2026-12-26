@@ -87,14 +87,10 @@ fun YtDlpQualityPickerDialog(
 ) {
     val context = LocalContext.current
     val colors = LocalFluxGetColors.current
-    val matched = remember(url) { YtFbUrlMatcher.extract(url) }
-    val isYouTube = matched?.platform == MediaPlatform.YOUTUBE
+    val matched = remember(url) { YtFbUrlMatcher.extractYouTube(url) }
+    val isYouTube = matched != null
     val usePrefetch = tabId != null && isYouTube
-    val titleRes = when (matched?.platform) {
-        MediaPlatform.FACEBOOK -> R.string.ytdlp_picker_title_facebook
-        MediaPlatform.TIKTOK -> R.string.ytdlp_picker_title_tiktok
-        else -> R.string.ytdlp_picker_title_youtube
-    }
+    val titleRes = R.string.ytdlp_picker_title_youtube
 
     var retryKey by remember { mutableIntStateOf(0) }
     var autoFetchSuppressed by remember(url, tabId) { mutableStateOf(false) }

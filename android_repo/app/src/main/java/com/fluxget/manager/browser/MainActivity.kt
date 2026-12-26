@@ -49,6 +49,7 @@ import com.fluxget.manager.downloads.ytdlp.YtDlpEngine
 import com.fluxget.manager.downloads.ytdlp.YtDlpPrefetchManager
 import com.fluxget.manager.downloads.ytdlp.YtDlpUpdateResult
 import com.fluxget.manager.downloads.ytdlp.YtFbUrlMatcher
+import com.fluxget.manager.mediacapture.PageMediaIdentity
 import kotlinx.coroutines.launch
 import android.webkit.WebSettings
 import com.fluxget.manager.tabs.TabManager
@@ -797,8 +798,8 @@ open class MainActivity : FluxGetActivity(), OverlayHostActivity, SnackbarHostAc
             DownloadsActivity.openYtDlpPicker(this, matchedYt.url, "", ua, matchedYt.url)
             return true
         }
-        val matchedFbTt = YtFbUrlMatcher.extractFacebookOrTikTok(sharedText) ?: return false
-        openNewTab(isIncognito = false, url = matchedFbTt.url, openedExternally = true)
+        val fbTtUrl = PageMediaIdentity.extractFacebookOrTikTokUrl(sharedText) ?: return false
+        openNewTab(isIncognito = false, url = fbTtUrl, openedExternally = true)
         return true
     }
 

@@ -43,7 +43,7 @@ class FormatBuilderTest {
         assertNotNull(info.thumbnailUrl)
 
         val ids = info.options.map { it.id }
-        assertEquals(listOf("best", "1080p", "720p", "360p", "audio_m4a", "audio_mp3"), ids)
+        assertEquals(listOf("best", "720p", "360p", "audio_m4a", "audio_mp3"), ids)
         // Best combines 1080p video + audio
         assertEquals(32_000_000L, info.options.first { it.id == "best" }.estimatedBytes)
         assertEquals(17_000_000L, info.options.first { it.id == "720p" }.estimatedBytes)
