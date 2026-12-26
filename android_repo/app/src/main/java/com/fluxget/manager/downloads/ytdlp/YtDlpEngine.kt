@@ -305,8 +305,8 @@ object YtDlpEngine {
                 }
 
                 val capturedErrorLine = StringBuilder()
-                val attemptErrorText: String
-                val diagSuffix: String
+                var attemptErrorText = ""
+                var diagSuffix = ""
 
                 try {
                     val request = YoutubeDLRequest(targetUrl).apply {

@@ -12,6 +12,9 @@ on:
           - release
           - debug
 
+permissions:
+  contents: write
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
@@ -109,50 +112,17 @@ jobs:
             echo "split=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Upload Universal APK (single build)
-        if: steps.mode.outputs.split == 'false'
-        uses: actions/upload-artifact@v7
+      - name: Publish Rolling Release
+        uses: softprops/action-gh-release@v3
         with:
-          name: FluxGet-Universal
-          path: android_repo/${{ steps.mode.outputs.apk_dir }}/*.apk
-          if-no-files-found: error
-
-      - name: Upload Universal APK
-        if: steps.mode.outputs.split == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: FluxGet-Universal
-          path: android_repo/${{ steps.mode.outputs.apk_dir }}/app-github-universal-*.apk
-          if-no-files-found: error
-
-      - name: Upload arm64-v8a APK
-        if: steps.mode.outputs.split == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: FluxGet-arm64-v8a
-          path: android_repo/${{ steps.mode.outputs.apk_dir }}/app-github-arm64-v8a-*.apk
-          if-no-files-found: warn
-
-      - name: Upload armeabi-v7a APK
-        if: steps.mode.outputs.split == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: FluxGet-armeabi-v7a
-          path: android_repo/${{ steps.mode.outputs.apk_dir }}/app-github-armeabi-v7a-*.apk
-          if-no-files-found: warn
-
-      - name: Upload x86 APK
-        if: steps.mode.outputs.split == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: FluxGet-x86
-          path: android_repo/${{ steps.mode.outputs.apk_dir }}/app-github-x86-*.apk
-          if-no-files-found: warn
-
-      - name: Upload x86_64 APK
-        if: steps.mode.outputs.split == 'true'
-        uses: actions/upload-artifact@v7
-        with:
-          name: FluxGet-x86_64
-          path: android_repo/${{ steps.mode.outputs.apk_dir }}/app-github-x86_64-*.apk
-          if-no-files-found: warn
+          tag_name: latest-build
+          name: "Latest Build (FluxGet)"
+          prerelease: true
+          make_latest: "false"
+          fail_on_unmatched_files: true
+          files: android_repo/${{ steps.mode.outputs.apk_dir }}/*.apk
+          body: |
+            Manual GitHub build (${{ steps.mode.outputs.variant }}).
+            Commit: ${{ github.sha }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
