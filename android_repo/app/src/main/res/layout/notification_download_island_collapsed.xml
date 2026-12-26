@@ -29,7 +29,7 @@
                 android:layout_gravity="center"
                 android:contentDescription="@null"
                 android:scaleType="fitCenter"
-                android:src="@drawable/ic_island_doc"
+                android:src="@drawable/ic_island_file"
                 android:tint="@color/island_shade_icon_tint" />
         </FrameLayout>
 

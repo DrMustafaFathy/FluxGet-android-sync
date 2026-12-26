@@ -403,6 +403,26 @@ internal fun sourceHost(item: DownloadItem): String? {
     return runCatching { Uri.parse(raw).host }.getOrNull()?.removePrefix("www.")?.takeIf { it.isNotBlank() }
 }
 
+internal fun truncateDownloadTitle(filename: String, maxChars: Int = 28): String {
+    val clean = filename.trim()
+    val totalCodePoints = clean.codePointCount(0, clean.length)
+    if (totalCodePoints <= maxChars) return clean
+
+    val dotIndex = clean.lastIndexOf('.')
+    if (dotIndex > 0 && dotIndex < clean.length - 1) {
+        val ext = clean.substring(dotIndex)
+        val extLen = ext.codePointCount(0, ext.length)
+        if (extLen <= 6 && maxChars - extLen - 1 >= 6) {
+            val headCodePoints = maxChars - extLen - 1
+            val endIndex = clean.offsetByCodePoints(0, headCodePoints)
+            return clean.substring(0, endIndex).trimEnd() + "\u2026" + ext
+        }
+    }
+    val cutCodePoints = (maxChars - 1).coerceAtLeast(1)
+    val endIndex = clean.offsetByCodePoints(0, cutCodePoints)
+    return clean.substring(0, endIndex).trimEnd() + "\u2026"
+}
+
 internal fun downloadKindIcon(kind: DownloadFileKind): ImageVector = when (kind) {
     DownloadFileKind.VIDEO -> Icons.Filled.Movie
     DownloadFileKind.AUDIO -> Icons.Filled.MusicNote

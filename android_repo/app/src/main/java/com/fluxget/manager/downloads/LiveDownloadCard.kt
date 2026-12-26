@@ -362,7 +362,7 @@ internal object LiveDownloadCard {
             }
         )
         val primaryAlpha = if (display.isComplete || display.isFailed || display.canToggle) 255 else 110
-        val categoryIcon = categoryIconRes(item.filename)
+        val categoryIcon = categoryIconRes(item)
         val hasMultiple = totalCount > 1
 
         val expanded = RemoteViews(context.packageName, R.layout.notification_download_island).apply {
@@ -506,7 +506,7 @@ internal object LiveDownloadCard {
 
         val builder = Notification.Builder(context, FluxGetDownloadManager.CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_badge_cutout)
-            .setLargeIcon(fileArtworkBitmap(context, categoryIconRes(item.filename)))
+            .setLargeIcon(fileArtworkBitmap(context, categoryIconRes(item)))
             .setColor(Color.WHITE)
             .setContentTitle(title)
             .setContentText(display.liveSubtitle)
@@ -1073,34 +1073,52 @@ internal object LiveDownloadCard {
         )
     }
 
+    private fun categoryIconRes(item: DownloadItem): Int {
+        if (item.isTorrent) return R.drawable.ic_island_torrent
+        if (item.isYtDlp) {
+            return if (item.ytdlp?.isAudioOnly == true) R.drawable.ic_island_audio else R.drawable.ic_island_video
+        }
+        return categoryIconRes(item.filename)
+    }
+
     private fun categoryIconRes(filename: String): Int {
         val ext = filename.substringAfterLast('.', "").lowercase()
         return when (ext) {
-            "mp4", "mkv", "avi", "mov", "webm", "flv", "wmv", "m4v", "3gp", "ts" -> R.drawable.ic_island_video
-            "mp3", "m4a", "aac", "flac", "ogg", "opus", "wav", "wma" -> R.drawable.ic_island_audio
-            "jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "heic", "avif" -> R.drawable.ic_island_image
-            "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso" -> R.drawable.ic_island_archive
-            "apk", "apks", "xapk", "aab" -> R.drawable.ic_island_apk
-            else -> R.drawable.ic_island_doc
+            "iso", "img", "dmg", "vhd", "vhdx", "vmdk", "cue", "bin" -> R.drawable.ic_island_disc
+            "apk", "apks", "apkm", "xapk", "apkz", "aab" -> R.drawable.ic_island_apk
+            "pdf" -> R.drawable.ic_island_pdf
+            "xls", "xlsx", "xlsm", "ods", "csv", "tsv", "numbers" -> R.drawable.ic_island_sheet
+            "ppt", "pptx", "pptm", "odp", "key" -> R.drawable.ic_island_slides
+            "epub", "mobi", "azw", "azw3", "azw4", "fb2", "djvu", "cbz", "cbr" -> R.drawable.ic_island_book
+            "srt", "vtt", "ass", "sub", "ssa", "sbv", "smi" -> R.drawable.ic_island_subtitle
+            "kt", "kts", "java", "py", "js", "mjs", "jsx", "tsx",
+            "c", "cpp", "cc", "h", "hpp", "cs", "go", "rs", "rb",
+            "php", "swift", "sh", "ps1", "lua", "sql", "yaml", "yml",
+            "toml", "ini", "cfg", "conf", "gradle", "json", "xml",
+            "html", "htm", "css", "scss", "less", "vue", "dart", "tex" -> R.drawable.ic_island_code
+            "ttf", "otf", "woff", "woff2", "eot" -> R.drawable.ic_island_font
+            "psd", "ai", "xd", "sketch", "fig", "indd", "eps", "odg" -> R.drawable.ic_island_design
+            "db", "sqlite", "sqlite3", "mdb", "accdb", "dbf" -> R.drawable.ic_island_db
+            "pem", "crt", "cer", "pfx", "p12", "der", "csr", "gpg", "pgp", "asc" -> R.drawable.ic_island_lock
+            "ics", "ical", "vcs", "vcf" -> R.drawable.ic_island_event
+            "torrent" -> R.drawable.ic_island_torrent
+            else -> when (DownloadCategories.categoryForFilename(filename)) {
+                DownloadCategories.CATEGORY_VIDEOS -> R.drawable.ic_island_video
+                DownloadCategories.CATEGORY_AUDIO -> R.drawable.ic_island_audio
+                DownloadCategories.CATEGORY_IMAGES -> R.drawable.ic_island_image
+                DownloadCategories.CATEGORY_DOCUMENTS -> R.drawable.ic_island_doc
+                DownloadCategories.CATEGORY_ARCHIVES -> R.drawable.ic_island_archive
+                DownloadCategories.CATEGORY_APPS -> R.drawable.ic_island_app
+                else -> R.drawable.ic_island_file
+            }
         }
     }
 
     private fun isNightMode(context: Context): Boolean =
         (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
 
-    private fun truncateTitle(filename: String, maxChars: Int): String {
-        val clean = filename.trim()
-        if (clean.length <= maxChars) return clean
-        val dotIndex = clean.lastIndexOf('.')
-        if (dotIndex > 0 && dotIndex < clean.length - 1) {
-            val ext = clean.substring(dotIndex)
-            if (ext.length <= 6 && maxChars - ext.length - 1 >= 6) {
-                val headLen = maxChars - ext.length - 1
-                return clean.substring(0, headLen).trimEnd() + "\u2026" + ext
-            }
-        }
-        return clean.substring(0, (maxChars - 1).coerceAtLeast(1)).trimEnd() + "\u2026"
-    }
+    private fun truncateTitle(filename: String, maxChars: Int): String =
+        truncateDownloadTitle(filename, maxChars)
 
     private fun openDownloadsPendingIntent(context: Context): PendingIntent =
         PendingIntent.getActivity(

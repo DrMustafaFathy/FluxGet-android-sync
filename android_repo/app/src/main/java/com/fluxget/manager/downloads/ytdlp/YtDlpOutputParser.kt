@@ -86,7 +86,8 @@ object YtDlpOutputParser {
                 lower.contains("live stream") ->
                 YtDlpErrorKind.LIVE_UNSUPPORTED
             lower.contains("cannot parse data") || lower.contains("no video formats found") ||
-                lower.contains("unsupported url") || lower.contains("unable to extract") ->
+                lower.contains("unsupported url") || lower.contains("unable to extract") ||
+                lower.contains("http error 403") ->
                 YtDlpErrorKind.PARSE_OR_UNSUPPORTED
             lower.contains("video unavailable") || lower.contains("has been removed") ||
                 lower.contains("does not exist") || lower.contains("http error 404") ||
@@ -134,8 +135,13 @@ object YtDlpOutputParser {
         if (text.isBlank()) return ""
         val lines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
         val errorLine = lines.lastOrNull { it.startsWith("ERROR:", ignoreCase = true) }
+            ?: lines.lastOrNull { it.contains("ERROR:", ignoreCase = true) }
             ?: lines.lastOrNull()
             ?: ""
-        return errorLine.removePrefix("ERROR:").removePrefix("error:").trim().take(240)
+        val stripped = errorLine.indexOf("ERROR:", ignoreCase = true)
+            .takeIf { it >= 0 }
+            ?.let { errorLine.substring(it + 6) }
+            ?: errorLine
+        return stripped.trim().take(240)
     }
 }

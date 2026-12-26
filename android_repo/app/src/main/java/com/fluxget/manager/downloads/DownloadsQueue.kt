@@ -730,7 +730,15 @@ internal fun DownloadCard(
                     )
                 }
                 Column(Modifier.weight(1f).padding(start = if (ring || appearance.showThumbnail) 12.dp else 0.dp, end = 8.dp)) {
-                    Text(item.filename, color = colors.onSurface, fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.Bold, maxLines = 3)
+                    Text(
+                        truncateDownloadTitle(item.filename, maxChars = 28),
+                        color = colors.onSurface,
+                        fontSize = 15.sp,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 3.dp)) {
                         if (info.percent != null) {
                             Text("${info.percent}%", color = accent, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
@@ -1024,7 +1032,15 @@ private fun UpNextRow(
             )
             DownloadThumb(item = item, modifier = Modifier.size(42.dp), requestPx = rememberPx(42.dp), iconSize = 20.dp, selected = isSelected, onSelectClick = onToggleSelect)
             Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
-                Text(item.filename, color = colors.onSurface, fontSize = 14.sp, lineHeight = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 2)
+                Text(
+                    truncateDownloadTitle(item.filename, maxChars = 26),
+                    color = colors.onSurface,
+                    fontSize = 14.sp,
+                    lineHeight = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
                 Text(
                     listOf(stringResource(R.string.download_status_queued), meta).filter { it.isNotBlank() }.joinToString(DOT),
                     color = colors.secondaryText, fontSize = 12.sp, lineHeight = 16.sp, modifier = Modifier.padding(top = 2.dp)
