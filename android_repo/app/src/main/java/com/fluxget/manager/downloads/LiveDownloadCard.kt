@@ -52,6 +52,7 @@ internal object LiveDownloadCard {
 
     private const val TITLE_MAX_SINGLE = 22
     private const val TITLE_MAX_MULTI = 18
+    private const val INVISIBLE_ACTION_LABEL = "\u200B"
 
     private const val REQ_OPEN_LIST = 90100
     private const val REQ_PREV = 90101
@@ -86,11 +87,11 @@ internal object LiveDownloadCard {
     fun isEnabled(context: Context): Boolean =
         DownloadAppearance.read(PreferenceManager.getDefaultSharedPreferences(context)).notifLiveUpdate
 
+    fun shouldUsePromotedLiveUpdates(context: Context): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && isEnabled(context)
+
     fun canUsePromotedLiveUpdates(context: Context): Boolean =
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA &&
-            runCatching {
-                context.getSystemService(NotificationManager::class.java).canPostPromotedNotifications()
-            }.getOrDefault(false)
+        shouldUsePromotedLiveUpdates(context)
 
     fun onAppOpened(context: Context) {
         val app = context.applicationContext
@@ -147,7 +148,6 @@ internal object LiveDownloadCard {
     fun markRecentlyFinished(context: Context, id: Int) {
         val app = context.applicationContext
         recentlyFinishedIds.add(id)
-        if (!isEnabled(app)) return
         refresh(app, force = true)
     }
 
@@ -176,8 +176,6 @@ internal object LiveDownloadCard {
 
     fun refresh(context: Context, force: Boolean = false): Boolean {
         val app = context.applicationContext
-        if (!isEnabled(app)) return false
-
         val nm = app.getSystemService(NotificationManager::class.java) ?: return false
         val items = eligibleItems()
 
@@ -212,15 +210,14 @@ internal object LiveDownloadCard {
 
         val currentIndex = items.indexOfFirst { it.id == current.id }.coerceAtLeast(0)
         val appearance = DownloadAppearance.read(PreferenceManager.getDefaultSharedPreferences(app))
-        val notification = if (canUsePromotedLiveUpdates(app)) {
+        val notification = if (shouldUsePromotedLiveUpdates(app)) {
             buildPromotedNotification(
                 context = app,
                 item = current,
                 index = currentIndex,
                 totalCount = items.size,
                 showProgress = appearance.notifProgress,
-                showSpeed = appearance.notifSpeed,
-                hideLabels = false
+                showSpeed = appearance.notifSpeed
             )
         } else {
             buildStandardShadeNotification(
@@ -342,25 +339,29 @@ internal object LiveDownloadCard {
         val prevPi = liveActionPendingIntent(context, DownloadActionReceiver.ACTION_LIVE_PREV, REQ_PREV)
         val nextPi = liveActionPendingIntent(context, DownloadActionReceiver.ACTION_LIVE_NEXT, REQ_NEXT)
 
+        val retryPi = downloadActionPendingIntent(context, DownloadActionReceiver.ACTION_RETRY, item.id)
         val primaryPi = when {
-            display.isFinished -> openItemPi
+            display.isComplete -> openItemPi
+            display.isFailed -> retryPi
             !display.canToggle -> noopPendingIntent(context)
             display.showsPause -> downloadActionPendingIntent(context, DownloadActionReceiver.ACTION_PAUSE, item.id)
             else -> downloadActionPendingIntent(context, DownloadActionReceiver.ACTION_RESUME, item.id)
         }
         val primaryIcon = when {
-            display.isFinished -> R.drawable.ic_island_open
+            display.isComplete -> R.drawable.ic_island_open
+            display.isFailed -> R.drawable.ic_island_retry
             display.showsPause -> R.drawable.ic_live_pause
             else -> R.drawable.ic_live_play
         }
         val primaryDesc = context.getString(
             when {
-                display.isFinished -> R.string.action_open
+                display.isComplete -> R.string.action_open
+                display.isFailed -> R.string.downloads_action_retry
                 display.showsPause -> R.string.action_pause
                 else -> R.string.action_resume
             }
         )
-        val primaryAlpha = if (display.isFinished || display.canToggle) 255 else 110
+        val primaryAlpha = if (display.isComplete || display.isFailed || display.canToggle) 255 else 110
         val categoryIcon = categoryIconRes(item.filename)
         val hasMultiple = totalCount > 1
 
@@ -410,7 +411,12 @@ internal object LiveDownloadCard {
                 setViewVisibility(R.id.island_progress_section, View.GONE)
             }
 
-            setOnClickPendingIntent(R.id.island_open, openItemPi)
+            if (display.isFailed) {
+                setViewVisibility(R.id.island_open, View.INVISIBLE)
+            } else {
+                setViewVisibility(R.id.island_open, View.VISIBLE)
+                setOnClickPendingIntent(R.id.island_open, if (display.isComplete) openItemPi else openListPi)
+            }
             setImageViewResource(R.id.island_primary, primaryIcon)
             setInt(R.id.island_primary, "setImageAlpha", primaryAlpha)
             setContentDescription(R.id.island_primary, primaryDesc)
@@ -463,7 +469,7 @@ internal object LiveDownloadCard {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
-            .setContentIntent(if (display.isFinished) openItemPi else openListPi)
+            .setContentIntent(if (display.isComplete) openItemPi else openListPi)
             .setDeleteIntent(dismissPi)
             .build()
     }
@@ -478,12 +484,12 @@ internal object LiveDownloadCard {
         index: Int,
         totalCount: Int,
         showProgress: Boolean,
-        showSpeed: Boolean,
-        hideLabels: Boolean
+        showSpeed: Boolean
     ): Notification {
         val display = buildDisplayModel(context, item, showSpeed)
         val openListPi = openDownloadsPendingIntent(context)
         val openItemPi = openItemPendingIntent(context, item)
+        val retryPi = downloadActionPendingIntent(context, DownloadActionReceiver.ACTION_RETRY, item.id)
         val dismissPi = liveActionPendingIntent(context, DownloadActionReceiver.ACTION_LIVE_DISMISS, REQ_DISMISS)
         val nextPi = liveActionPendingIntent(context, DownloadActionReceiver.ACTION_LIVE_NEXT, REQ_NEXT)
 
@@ -507,7 +513,7 @@ internal object LiveDownloadCard {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_PROGRESS)
-            .setContentIntent(if (display.isFinished) openItemPi else openListPi)
+            .setContentIntent(if (display.isComplete) openItemPi else openListPi)
             .setDeleteIntent(dismissPi)
 
         builder.extras.putBoolean(EXTRA_REQUEST_PROMOTED_ONGOING, true)
@@ -538,46 +544,46 @@ internal object LiveDownloadCard {
             builder.setStyle(Notification.BigTextStyle().bigText(display.liveSubtitle))
         }
 
-        fun makeAction(iconRes: Int, label: String, pi: PendingIntent): Notification.Action =
+        // Use a real invisible zero-width character so ColorOS/Android 16 renders icon-only buttons cleanly.
+        fun makeIconAction(iconRes: Int, pi: PendingIntent): Notification.Action =
             Notification.Action.Builder(
                 Icon.createWithResource(context, iconRes),
-                if (hideLabels) "" else label,
+                INVISIBLE_ACTION_LABEL,
                 pi
             ).build()
 
-        val openAction = makeAction(R.drawable.ic_island_open, context.getString(R.string.action_open), openItemPi)
-        val dismissAction = makeAction(R.drawable.ic_live_close, context.getString(R.string.live_card_close), dismissPi)
-        val nextAction = makeAction(R.drawable.ic_live_next, context.getString(R.string.live_card_next), nextPi)
-        val toggleAction = if (display.showsPause) {
-            makeAction(
+        val primaryAction = when {
+            display.isComplete -> makeIconAction(R.drawable.ic_island_open, openItemPi)
+            display.isFailed -> makeIconAction(R.drawable.ic_island_retry, retryPi)
+            display.showsPause -> makeIconAction(
                 android.R.drawable.ic_media_pause,
-                context.getString(R.string.action_pause),
-                downloadActionPendingIntent(context, DownloadActionReceiver.ACTION_PAUSE, item.id)
+                if (display.canToggle) {
+                    downloadActionPendingIntent(context, DownloadActionReceiver.ACTION_PAUSE, item.id)
+                } else {
+                    noopPendingIntent(context)
+                }
             )
-        } else {
-            makeAction(
+            else -> makeIconAction(
                 android.R.drawable.ic_media_play,
-                context.getString(R.string.action_resume),
-                downloadActionPendingIntent(context, DownloadActionReceiver.ACTION_RESUME, item.id)
+                if (display.canToggle) {
+                    downloadActionPendingIntent(context, DownloadActionReceiver.ACTION_RESUME, item.id)
+                } else {
+                    noopPendingIntent(context)
+                }
             )
         }
 
-        // Android 16 ProgressStyle displays at most 3 action slots cleanly.
-        if (totalCount > 1) {
-            if (display.isFinished || !display.canToggle) {
-                builder.addAction(openAction)
-            } else {
-                builder.addAction(toggleAction)
-            }
-            builder.addAction(nextAction)
-            builder.addAction(dismissAction)
+        val nextAction = if (totalCount > 1) {
+            makeIconAction(R.drawable.ic_live_next, nextPi)
         } else {
-            builder.addAction(openAction)
-            if (!display.isFinished && display.canToggle) {
-                builder.addAction(toggleAction)
-            }
-            builder.addAction(dismissAction)
+            makeIconAction(R.drawable.ic_live_next_disabled, noopPendingIntent(context))
         }
+        val dismissAction = makeIconAction(R.drawable.ic_live_close, dismissPi)
+
+        // Always emit exact 3 icon-only slots: Smart Primary | Next (dimmed if single) | Dismiss (X).
+        builder.addAction(primaryAction)
+        builder.addAction(nextAction)
+        builder.addAction(dismissAction)
 
         return builder.build()
     }
@@ -831,14 +837,14 @@ internal object LiveDownloadCard {
         val barState: BarState,
         val showsPause: Boolean,
         val canToggle: Boolean,
-        val isFinished: Boolean
+        val isComplete: Boolean,
+        val isFailed: Boolean
     )
 
     private fun buildDisplayModel(context: Context, item: DownloadItem, showSpeed: Boolean): DisplayModel {
         val pct = item.progressPercent
         val downloadedStr = if (item.bytesDownloaded > 0L) formatFileSize(item.bytesDownloaded) else "0 B"
         val totalStr = if (item.totalBytes > 0L) formatFileSize(item.totalBytes) else "\u2014"
-        val sizePair = if (item.totalBytes > 0L) "$downloadedStr / $totalStr" else null
 
         val badgeRes: Int
         val statusLabel: String
@@ -848,7 +854,8 @@ internal object LiveDownloadCard {
         var barState = BarState.PAUSED
         var showsPause = false
         var canToggle = true
-        var isFinished = false
+        var isComplete = false
+        var isFailed = false
         var rightLabel = if (!indeterminate && item.totalBytes <= 0L) "100%" else totalStr
         var leftLabel = if (!indeterminate && item.totalBytes <= 0L) "$progress%" else downloadedStr
 
@@ -860,7 +867,7 @@ internal object LiveDownloadCard {
                 indeterminate = false
                 barState = BarState.COMPLETED
                 canToggle = false
-                isFinished = true
+                isComplete = true
                 leftLabel = "100%"
                 rightLabel = if (item.totalBytes > 0L) totalStr else downloadedStr
             }
@@ -871,8 +878,8 @@ internal object LiveDownloadCard {
                 indeterminate = false
                 barState = BarState.PAUSED
                 canToggle = false
-                isFinished = true
-                if (pct >= 0) extraParts.add("$pct%")
+                isFailed = true
+                if (pct > 0) extraParts.add("$pct%")
             }
             DownloadStatus.CONNECTING -> {
                 badgeRes = R.drawable.ic_island_dot_processing
@@ -1022,13 +1029,30 @@ internal object LiveDownloadCard {
 
         val liveSubtitle = buildString {
             append(statusLabel)
-            if (item.status == DownloadStatus.PAUSED && sizePair != null) {
-                append(" \u2022 ")
-                append(sizePair)
-            } else {
-                extraParts.forEach { part ->
-                    append(" \u2022 ")
-                    append(part)
+            when (item.status) {
+                DownloadStatus.COMPLETE -> {
+                    val size = if (item.totalBytes > 0L) totalStr else if (item.bytesDownloaded > 0L) downloadedStr else null
+                    if (size != null) {
+                        append(" \u2022 ")
+                        append(size)
+                    }
+                }
+                DownloadStatus.PAUSED -> {
+                    if (pct >= 0) {
+                        append(" \u2022 ")
+                        append("$pct%")
+                    }
+                    val size = if (item.totalBytes > 0L) totalStr else if (item.bytesDownloaded > 0L) downloadedStr else null
+                    if (size != null) {
+                        append(" \u2022 ")
+                        append(size)
+                    }
+                }
+                else -> {
+                    extraParts.forEach { part ->
+                        append(" \u2022 ")
+                        append(part)
+                    }
                 }
             }
         }
@@ -1044,7 +1068,8 @@ internal object LiveDownloadCard {
             barState = barState,
             showsPause = showsPause,
             canToggle = canToggle,
-            isFinished = isFinished
+            isComplete = isComplete,
+            isFailed = isFailed
         )
     }
 
@@ -1116,7 +1141,11 @@ internal object LiveDownloadCard {
     private fun downloadActionPendingIntent(context: Context, action: String, id: Int): PendingIntent =
         PendingIntent.getBroadcast(
             context,
-            id xor if (action == DownloadActionReceiver.ACTION_PAUSE) 0x10000000 else 0x20000000,
+            id xor when (action) {
+                DownloadActionReceiver.ACTION_PAUSE -> 0x10000000
+                DownloadActionReceiver.ACTION_RETRY -> 0x50000000
+                else -> 0x20000000
+            },
             Intent(context, DownloadActionReceiver::class.java).apply {
                 this.action = action
                 putExtra(DownloadActionReceiver.EXTRA_ID, id)

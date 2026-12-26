@@ -669,6 +669,7 @@
             <intent-filter>
                 <action android:name="com.fluxget.manager.DOWNLOAD_PAUSE" />
                 <action android:name="com.fluxget.manager.DOWNLOAD_RESUME" />
+                <action android:name="com.fluxget.manager.DOWNLOAD_RETRY" />
                 <action android:name="com.fluxget.manager.LIVE_PREV" />
                 <action android:name="com.fluxget.manager.LIVE_NEXT" />
                 <action android:name="com.fluxget.manager.LIVE_DISMISS" />

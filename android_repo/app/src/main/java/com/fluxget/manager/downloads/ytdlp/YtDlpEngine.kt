@@ -68,14 +68,21 @@ object YtDlpEngine {
     }
 
     suspend fun ensureInitialized(context: Context): Boolean {
-        if (initialized) return true
+        if (initialized && ffmpegReady) return true
         val appContext = context.applicationContext
         return initMutex.withLock {
-            if (initialized) return@withLock true
-            try {
-                YoutubeDL.getInstance().init(appContext)
-                initialized = true
-                lastInitError = null
+            if (!initialized) {
+                try {
+                    YoutubeDL.getInstance().init(appContext)
+                    initialized = true
+                    lastInitError = null
+                } catch (e: Throwable) {
+                    lastInitError = e.message ?: e.javaClass.simpleName
+                    Log.e(TAG, "YoutubeDL initialization failed", e)
+                    return@withLock false
+                }
+            }
+            if (!ffmpegReady) {
                 try {
                     FFmpeg.getInstance().init(appContext)
                     ffmpegReady = true
@@ -83,12 +90,8 @@ object YtDlpEngine {
                     ffmpegReady = false
                     Log.w(TAG, "FFmpeg initialization failed; continuing with yt-dlp only", e)
                 }
-                true
-            } catch (e: Throwable) {
-                lastInitError = e.message ?: e.javaClass.simpleName
-                Log.e(TAG, "YoutubeDL initialization failed", e)
-                false
             }
+            true
         }
     }
 
@@ -235,11 +238,14 @@ object YtDlpEngine {
             null
         }
         val processId = "$PROCESS_PREFIX$downloadId"
-        val outputTemplate = File(outputDir, "$baseNameWithoutExt.%(ext)s").absolutePath
+        val safeStem = "media_$downloadId"
+        val outputTemplate = File(outputDir, "$safeStem.%(ext)s").absolutePath
+        val effectiveFormat = resolveDownloadFormat(formatSelector, targetExtension, extractAudioFormat, ffmpegReady)
+        val capturedErrorLine = StringBuilder()
 
         try {
             val request = YoutubeDLRequest(targetUrl).apply {
-                addOption("-f", formatSelector)
+                addOption("-f", effectiveFormat)
                 addOption("--no-playlist")
                 addOption("--no-mtime")
                 addOption("--newline")
@@ -248,34 +254,44 @@ object YtDlpEngine {
                 addOption("--fragment-retries", "3")
                 addOption("--socket-timeout", "30")
                 addOption("-o", outputTemplate)
-                if (extractAudioFormat != null) {
+                if (extractAudioFormat != null && ffmpegReady) {
                     addOption("-x")
                     addOption("--audio-format", extractAudioFormat)
                     addOption("--audio-quality", "0")
-                } else if (targetExtension.equals("mp4", true)) {
+                } else if (targetExtension.equals("mp4", true) && ffmpegReady) {
                     addOption("--merge-output-format", "mp4")
-                } else if (targetExtension.equals("m4a", true)) {
-                    addOption("--remux-video", "m4a")
                 }
                 applyCommonOptions(appContext, cookieFile, userAgent, referer)
             }
 
-            onProgress(YtDlpProgress.Preparing)
+            runCatching { onProgress(YtDlpProgress.Preparing) }
 
             val response = YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
-                val parsed = YtDlpOutputParser.parseLine(line)
-                if (parsed != null) {
-                    onProgress(parsed)
-                } else if (progress >= 0f) {
-                    onProgress(
-                        YtDlpProgress.Downloading(
-                            percent = progress.coerceIn(0f, 100f),
-                            downloadedBytes = null,
-                            totalBytes = null,
-                            speedBytesPerSec = null,
-                            etaSeconds = etaInSeconds.takeIf { it >= 0L }
+                if (!line.isNullOrBlank() && line.contains("ERROR:", ignoreCase = true)) {
+                    synchronized(capturedErrorLine) {
+                        capturedErrorLine.setLength(0)
+                        capturedErrorLine.append(line.trim())
+                    }
+                }
+                try {
+                    val parsed = YtDlpOutputParser.parseLine(line)
+                    if (parsed != null) {
+                        onProgress(parsed)
+                    } else if (progress >= 0f) {
+                        onProgress(
+                            YtDlpProgress.Downloading(
+                                percent = progress.coerceIn(0f, 100f),
+                                downloadedBytes = null,
+                                totalBytes = null,
+                                speedBytesPerSec = null,
+                                etaSeconds = etaInSeconds.takeIf { it >= 0L }
+                            )
                         )
-                    )
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (cbErr: Throwable) {
+                    Log.w(TAG, "Ignoring yt-dlp progress callback error", cbErr)
                 }
             }
 
@@ -284,12 +300,17 @@ object YtDlpEngine {
             }
 
             if (response.exitCode != 0) {
+                val callbackErr = synchronized(capturedErrorLine) { capturedErrorLine.toString() }
+                val rawErr = listOf(response.err, callbackErr, response.out)
+                    .firstOrNull { !it.isNullOrBlank() }
+                    .orEmpty()
+                Log.w(TAG, "yt-dlp failed (exit=${response.exitCode}, ffmpeg=$ffmpegReady, fmt=$effectiveFormat): $rawErr")
                 return@withContext YtDlpDownloadResult.Failure(
-                    YtDlpOutputParser.classifyError(response.err.ifBlank { response.out })
+                    YtDlpOutputParser.classifyError(rawErr)
                 )
             }
 
-            val outputFile = findCompletedOutput(outputDir, baseNameWithoutExt, targetExtension)
+            val outputFile = findCompletedOutput(outputDir, safeStem, baseNameWithoutExt, targetExtension)
                 ?: return@withContext YtDlpDownloadResult.Failure(
                     YtDlpError(YtDlpErrorKind.INVALID_OUTPUT, "No output file produced")
                 )
@@ -308,6 +329,7 @@ object YtDlpEngine {
             ) {
                 YtDlpDownloadResult.Cancelled
             } else {
+                Log.w(TAG, "yt-dlp exception (ffmpeg=$ffmpegReady, fmt=$effectiveFormat)", e)
                 YtDlpDownloadResult.Failure(YtDlpOutputParser.classifyError(e.message))
             }
         } finally {
@@ -316,22 +338,50 @@ object YtDlpEngine {
         }
     }
 
-    fun localizeError(context: Context, error: YtDlpError): String = when (error.kind) {
-        YtDlpErrorKind.PRIVATE_OR_LOGIN -> context.getString(R.string.ytdlp_error_private_login)
-        YtDlpErrorKind.AGE_RESTRICTED -> context.getString(R.string.ytdlp_error_age_restricted)
-        YtDlpErrorKind.REGION_BLOCKED -> context.getString(R.string.ytdlp_error_region_blocked)
-        YtDlpErrorKind.UNAVAILABLE -> context.getString(R.string.ytdlp_error_unavailable)
-        YtDlpErrorKind.PARSE_OR_UNSUPPORTED -> context.getString(R.string.ytdlp_error_parse_or_browser)
-        YtDlpErrorKind.DRM_PROTECTED -> context.getString(R.string.ytdlp_error_drm)
-        YtDlpErrorKind.NETWORK -> context.getString(R.string.ytdlp_error_network)
-        YtDlpErrorKind.LIVE_UNSUPPORTED -> context.getString(R.string.ytdlp_error_live)
-        YtDlpErrorKind.ENGINE_INIT -> {
-            val base = context.getString(R.string.ytdlp_error_engine_init)
-            val detail = error.detail.trim()
-            if (detail.isNotEmpty()) "$base ($detail)" else base
+    private fun resolveDownloadFormat(
+        formatSelector: String,
+        targetExtension: String,
+        extractAudioFormat: String?,
+        ffmpegAvailable: Boolean
+    ): String {
+        if (ffmpegAvailable || !formatSelector.contains('+')) {
+            return formatSelector
         }
-        YtDlpErrorKind.INVALID_OUTPUT -> context.getString(R.string.ytdlp_error_invalid_output)
-        YtDlpErrorKind.UNKNOWN -> context.getString(R.string.ytdlp_error_unknown, error.detail.ifBlank { "" }).trim()
+        if (extractAudioFormat != null || targetExtension.equals("m4a", true) || targetExtension.equals("mp3", true)) {
+            return "bestaudio[ext=m4a]/bestaudio/best"
+        }
+        val heightMatch = Regex("""height=(\d+)""").find(formatSelector)?.groupValues?.getOrNull(1)
+        return if (heightMatch != null) {
+            "best[height<=$heightMatch][ext=mp4]/best[height<=$heightMatch]/best[ext=mp4]/best"
+        } else {
+            "best[ext=mp4]/best"
+        }
+    }
+
+    fun localizeError(context: Context, error: YtDlpError): String {
+        val detail = error.detail.trim()
+        return when (error.kind) {
+            YtDlpErrorKind.PRIVATE_OR_LOGIN -> context.getString(R.string.ytdlp_error_private_login)
+            YtDlpErrorKind.AGE_RESTRICTED -> context.getString(R.string.ytdlp_error_age_restricted)
+            YtDlpErrorKind.REGION_BLOCKED -> context.getString(R.string.ytdlp_error_region_blocked)
+            YtDlpErrorKind.UNAVAILABLE -> context.getString(R.string.ytdlp_error_unavailable)
+            YtDlpErrorKind.PARSE_OR_UNSUPPORTED -> {
+                val base = context.getString(R.string.ytdlp_error_parse_or_browser)
+                if (detail.isNotEmpty() && !base.contains(detail, ignoreCase = true)) "$base ($detail)" else base
+            }
+            YtDlpErrorKind.DRM_PROTECTED -> context.getString(R.string.ytdlp_error_drm)
+            YtDlpErrorKind.NETWORK -> context.getString(R.string.ytdlp_error_network)
+            YtDlpErrorKind.LIVE_UNSUPPORTED -> context.getString(R.string.ytdlp_error_live)
+            YtDlpErrorKind.ENGINE_INIT -> {
+                val base = context.getString(R.string.ytdlp_error_engine_init)
+                if (detail.isNotEmpty()) "$base ($detail)" else base
+            }
+            YtDlpErrorKind.INVALID_OUTPUT -> {
+                val base = context.getString(R.string.ytdlp_error_invalid_output)
+                if (detail.isNotEmpty()) "$base ($detail)" else base
+            }
+            YtDlpErrorKind.UNKNOWN -> context.getString(R.string.ytdlp_error_unknown, detail).trim()
+        }
     }
 
     private fun YoutubeDLRequest.applyCommonOptions(
@@ -384,7 +434,9 @@ object YtDlpEngine {
         }.getOrNull()
     }
 
-    private fun findCompletedOutput(dir: File, baseName: String, expectedExt: String): File? {
+    private fun findCompletedOutput(dir: File, safeStem: String, baseName: String, expectedExt: String): File? {
+        val safeExact = File(dir, "$safeStem.$expectedExt")
+        if (safeExact.isFile && safeExact.length() > 0L) return safeExact
         val exact = File(dir, "$baseName.$expectedExt")
         if (exact.isFile && exact.length() > 0L) return exact
         return dir.listFiles()

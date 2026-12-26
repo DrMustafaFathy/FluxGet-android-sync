@@ -147,7 +147,7 @@ object FormatBuilder {
                         label = "${target}p",
                         height = target,
                         extension = "mp4",
-                        formatSelector = "bestvideo[height=$target][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height=$target]+bestaudio/best[height=$target][ext=mp4]/best[height<=$target]",
+                        formatSelector = "bestvideo[height=$target][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height=$target]+bestaudio/best[height=$target][ext=mp4]/best[height<=$target]/best",
                         isAudioOnly = false,
                         estimatedBytes = combinedBytes
                     )

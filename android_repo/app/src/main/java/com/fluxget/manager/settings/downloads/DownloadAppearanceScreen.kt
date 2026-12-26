@@ -1,10 +1,7 @@
 package com.fluxget.manager.settings.downloads
 
 import com.fluxget.manager.settings.common.SettingsGroup
-import android.content.Context
-import android.content.Intent
 import android.content.SharedPreferences
-import android.provider.Settings
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -29,7 +26,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -45,8 +41,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
 import androidx.preference.PreferenceManager
 import com.fluxget.manager.R
 import com.fluxget.manager.downloads.DownloadAppearance
@@ -220,19 +214,8 @@ fun DownloadAppearancePane(activity: SettingsActivity) {
     var dialog by remember { mutableStateOf<String?>(null) }
     val appearance = remember(version) { DownloadAppearance.read(prefs) }
     val libraryViewMode = remember(version) { LibraryViewModeStore.load(prefs) }
-    val liveAllowed = remember(version) { DownloadNotificationHelper.canPostLiveUpdates(activity) }
     val pushEnabled = remember(version) {
         prefs[DownloadSettingsKeys.PUSH_NOTIFICATIONS]
-    }
-
-    if (DownloadNotificationHelper.supportsLiveUpdates()) {
-        DisposableEffect(activity) {
-            val observer = LifecycleEventObserver { _, event ->
-                if (event == Lifecycle.Event.ON_RESUME) version++
-            }
-            activity.lifecycle.addObserver(observer)
-            onDispose { activity.lifecycle.removeObserver(observer) }
-        }
     }
 
     fun save(block: SharedPreferences.Editor.() -> Unit) {
@@ -446,26 +429,7 @@ fun DownloadAppearancePane(activity: SettingsActivity) {
                     onClick = { flip(DownloadAppearanceKeys.NOTIF_LIVE_UPDATE, appearance.notifLiveUpdate) },
                     trailing = { FluxGetSwitch(checked = appearance.notifLiveUpdate) }
                 )
-                if (appearance.notifLiveUpdate && !liveAllowed) {
-                    RowDivider(colors.divider)
-                    SettingsRow(DownloadAppearanceSettings.NOTIF_LIVE_BLOCKED, onClick = { openLiveUpdateSettings(activity) })
-                }
             }
-        }
-    }
-}
-
-private fun openLiveUpdateSettings(context: Context) {
-    val promoted = Intent("android.settings.MANAGE_APP_PROMOTED_NOTIFICATIONS")
-        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-    val general = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
-        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
-    try {
-        context.startActivity(promoted)
-    } catch (_: Exception) {
-        try {
-            context.startActivity(general)
-        } catch (_: Exception) {
         }
     }
 }

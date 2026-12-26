@@ -28,7 +28,7 @@ internal object YtDlpDownloadJob {
     private const val PROGRESS_PUBLISH_INTERVAL_MS = 250L
 
     fun stagingDirFor(context: Context, id: Int): File =
-        File(DownloadFileHelper.tempDownloadDir(context), "ytdlp_$id")
+        File(context.filesDir, "ytdlp_staging/ytdlp_$id")
 
     suspend fun run(context: Context, initialItem: DownloadItem) {
         val source = initialItem.ytdlp ?: run {
@@ -154,6 +154,7 @@ internal object YtDlpDownloadJob {
                 keepStagingForResume = true
                 DownloadLifecycle.settleStopped(context, item)
             } else {
+                DownloadLog.w(item.id, "YTDLP") { "Unexpected yt-dlp error: ${e.javaClass.simpleName}: ${e.message}" }
                 DownloadLifecycle.fail(context, item, e.message ?: "yt-dlp error", scheduleRetry = false)
             }
         } finally {

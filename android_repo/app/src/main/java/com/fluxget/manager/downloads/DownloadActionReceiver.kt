@@ -9,6 +9,7 @@ class DownloadActionReceiver : BroadcastReceiver() {
     companion object {
         const val ACTION_PAUSE        = "com.fluxget.manager.DOWNLOAD_PAUSE"
         const val ACTION_RESUME       = "com.fluxget.manager.DOWNLOAD_RESUME"
+        const val ACTION_RETRY        = "com.fluxget.manager.DOWNLOAD_RETRY"
         const val ACTION_CANCEL       = "com.fluxget.manager.DOWNLOAD_CANCEL"
         const val ACTION_DISMISS      = "com.fluxget.manager.DOWNLOAD_DISMISS"
         const val ACTION_LIVE_PREV    = "com.fluxget.manager.LIVE_PREV"
@@ -54,6 +55,12 @@ class DownloadActionReceiver : BroadcastReceiver() {
                         DownloadNotificationHelper.clearDismissed(id)
                         LiveDownloadCard.focusItem(appContext, id)
                         FluxGetDownloadManager.resume(appContext, id)
+                        LiveDownloadCard.refresh(appContext, force = true)
+                    }
+                    ACTION_RETRY -> {
+                        DownloadNotificationHelper.clearDismissed(id)
+                        LiveDownloadCard.focusItem(appContext, id)
+                        FluxGetDownloadManager.retryFailed(appContext, id)
                         LiveDownloadCard.refresh(appContext, force = true)
                     }
                     ACTION_CANCEL -> {

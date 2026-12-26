@@ -66,9 +66,7 @@ internal object DownloadNotificationHelper {
         dismissedProgressIds.add(id)
         lastProgressPostAt.remove(id)
         context.getSystemService(NotificationManager::class.java).cancel(id)
-        if (LiveDownloadCard.isEnabled(context)) {
-            LiveDownloadCard.refresh(context, force = true)
-        }
+        LiveDownloadCard.refresh(context, force = true)
     }
 
     fun clearDismissed(id: Int) {
@@ -145,11 +143,8 @@ internal object DownloadNotificationHelper {
 
     fun showQueuedNotification(context: Context, item: DownloadItem) {
         if (FluxGetDownloadManager.isRemoved(item.id) || item.id in dismissedProgressIds) return
-        if (LiveDownloadCard.isEnabled(context)) {
-            context.getSystemService(NotificationManager::class.java).cancel(item.id)
-            LiveDownloadCard.refresh(context, force = true)
-            return
-        }
+        context.getSystemService(NotificationManager::class.java).cancel(item.id)
+        if (LiveDownloadCard.refresh(context, force = true)) return
         takeGlobalSlot(force = true)
         val nm = context.getSystemService(NotificationManager::class.java)
         val builder = NotificationCompat.Builder(context, FluxGetDownloadManager.CHANNEL_ID)
@@ -170,12 +165,9 @@ internal object DownloadNotificationHelper {
 
     fun showProgressNotification(context: Context, item: DownloadItem) {
         if (FluxGetDownloadManager.isRemoved(item.id) || item.id in dismissedProgressIds) return
-        if (LiveDownloadCard.isEnabled(context)) {
-            LiveDownloadCard.onDownloadStarted(context, item.id)
-            context.getSystemService(NotificationManager::class.java).cancel(item.id)
-            LiveDownloadCard.refresh(context, force = true)
-            return
-        }
+        LiveDownloadCard.onDownloadStarted(context, item.id)
+        context.getSystemService(NotificationManager::class.java).cancel(item.id)
+        if (LiveDownloadCard.refresh(context, force = true)) return
         takeGlobalSlot(force = true)
         postProgressNotification(context, item)
     }
@@ -474,11 +466,8 @@ internal object DownloadNotificationHelper {
         val contentText = if (progressText != null) "$progressText  \u2022  $metaLabel" else metaLabel
 
         val appearance = appearance(context)
-        if (appearance.notifLiveUpdate) {
-            nm.cancel(item.id)
-            LiveDownloadCard.refresh(context, force = true)
-            return
-        }
+        nm.cancel(item.id)
+        if (LiveDownloadCard.refresh(context, force = true)) return
 
         val builder = NotificationCompat.Builder(context, FluxGetDownloadManager.CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_24)
@@ -504,16 +493,12 @@ internal object DownloadNotificationHelper {
         val nm = context.getSystemService(NotificationManager::class.java)
         if (item.file == null && item.contentUri == null) {
             nm.cancel(item.id)
-            if (LiveDownloadCard.isEnabled(context)) {
-                LiveDownloadCard.markRecentlyFinished(context, item.id)
-            }
+            LiveDownloadCard.markRecentlyFinished(context, item.id)
             return
         }
 
         nm.cancel(item.id)
-        if (LiveDownloadCard.isEnabled(context)) {
-            LiveDownloadCard.markRecentlyFinished(context, item.id)
-        }
+        LiveDownloadCard.markRecentlyFinished(context, item.id)
 
         if (!isPushEnabled(context)) return
 
@@ -554,9 +539,7 @@ internal object DownloadNotificationHelper {
         dismissedProgressIds.remove(item.id)
         lastProgressPostAt.remove(item.id)
         val nm = context.getSystemService(NotificationManager::class.java)
-        if (LiveDownloadCard.isEnabled(context)) {
-            LiveDownloadCard.markRecentlyFinished(context, item.id)
-        }
+        LiveDownloadCard.markRecentlyFinished(context, item.id)
         if (!isPushEnabled(context)) {
             nm.cancel(item.id)
             return
@@ -579,10 +562,7 @@ internal object DownloadNotificationHelper {
         lastProgressPostAt.remove(item.id)
         val nm = context.getSystemService(NotificationManager::class.java)
         nm.cancel(item.id)
-        if (LiveDownloadCard.isEnabled(context)) {
-            LiveDownloadCard.refresh(context, force = true)
-            return
-        }
+        if (LiveDownloadCard.refresh(context, force = true)) return
         if (!isPushEnabled(context)) return
         val downloadsPi = downloadsListPendingIntent(context)
         val retryText = if (item.retryDelaySec > 0)
