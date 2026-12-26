@@ -1288,6 +1288,7 @@ object FluxGetDownloadManager {
 
     fun resume(context: Context, id: Int) {
         DownloadNotificationHelper.clearDismissed(id)
+        LiveDownloadCard.focusItem(context, id)
         DownloadLifecycle.resume(context, id)
     }
 
@@ -1309,7 +1310,7 @@ object FluxGetDownloadManager {
         nm.cancel(id)
         DownloadNotificationHelper.cancelCompleteNotification(context, id)
         _downloads.update { list -> list.filterNot { it.id == id } }
-        DownloadNotificationHelper.onItemRemoved(context, id)
+        LiveDownloadCard.refresh(context, force = true)
         val appCtx = appContext
         applicationScope.launch {
             jobs.forEach { j ->

@@ -56,31 +56,20 @@ internal fun MainActivity.mountMediaCaptureDialog(skipYtDlp: Boolean = false) {
     val tabId = tabManager.activeTab?.id ?: return
     val webView = tabManager.activeTab?.webView
     val pageUrl = webView?.url ?: ""
-    val matchedYtFb = if (skipYtDlp) null else YtFbUrlMatcher.extract(pageUrl)
-    if (matchedYtFb != null) {
+    val matchedYt = if (skipYtDlp) null else YtFbUrlMatcher.extractYouTube(pageUrl)
+    if (matchedYt != null) {
         val userAgent = webView?.settings?.userAgentString?.takeIf { it.isNotBlank() }
             ?: WebSettings.getDefaultUserAgent(this)
-        val isYouTube = matchedYtFb.platform == MediaPlatform.YOUTUBE
-        val browserCookies = if (!isYouTube) {
-            val profileId = activeProfileId()
-            WebProfiles.cookieFor(profileId, pageUrl)
-                .ifBlank { WebProfiles.cookieFor(profileId, matchedYtFb.url) }
-        } else {
-            ""
-        }
-        val useCookies = !isYouTube && browserCookies.isNotBlank()
         overlayContent = {
             FluxGetComposeTheme {
                 YtDlpQualityPickerDialog(
-                    url = matchedYtFb.url,
-                    cookies = if (useCookies) browserCookies else null,
+                    url = matchedYt.url,
+                    cookies = null,
                     userAgent = userAgent,
                     referer = pageUrl,
-                    useBrowserCookies = useCookies,
-                    tabId = if (isYouTube) tabId else null,
-                    onFallbackToMediaCapture = if (!isYouTube) {
-                        { mountMediaCaptureDialog(skipYtDlp = true) }
-                    } else null,
+                    useBrowserCookies = false,
+                    tabId = tabId,
+                    onFallbackToMediaCapture = null,
                     onDismiss = { overlayContent = null },
                     onSelect = { info, option ->
                         overlayContent = null
@@ -90,7 +79,7 @@ internal fun MainActivity.mountMediaCaptureDialog(skipYtDlp: Boolean = false) {
                                 context = this@mountMediaCaptureDialog,
                                 info = info,
                                 option = option,
-                                cookies = if (useCookies) browserCookies else "",
+                                cookies = "",
                                 userAgent = userAgent,
                                 referer = pageUrl,
                                 unmeteredOnlyOverride = effectiveUnmetered

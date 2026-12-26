@@ -185,7 +185,7 @@ class BackgroundPlaybackService : LifecycleService() {
                 PlaybackState.CustomAction.Builder(
                     CUSTOM_ACTION_CLOSE,
                     getString(R.string.action_close),
-                    android.R.drawable.ic_menu_close_clear_cancel
+                    R.drawable.ic_live_close
                 ).build()
             )
         return builder.build()
@@ -216,7 +216,7 @@ class BackgroundPlaybackService : LifecycleService() {
             compact.add(actions.size)
             actions.add(action(android.R.drawable.ic_media_next, R.string.background_playback_next, ACTION_NEXT, 5))
         }
-        actions.add(action(android.R.drawable.ic_menu_close_clear_cancel, R.string.action_close, ACTION_STOP, 3))
+        actions.add(action(R.drawable.ic_live_close, R.string.action_close, ACTION_STOP, 3))
         if (compact.size < 3) compact.add(actions.lastIndex)
         val builder = Notification.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification_24)

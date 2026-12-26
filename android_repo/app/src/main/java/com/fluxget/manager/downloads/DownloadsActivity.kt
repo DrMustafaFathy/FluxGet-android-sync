@@ -586,6 +586,16 @@ open class DownloadsActivity :FluxGetActivity(), OverlayHostActivity, SnackbarHo
         )
     }
 
+    internal fun openUrlInBrowser(url: String) {
+        startActivity(
+            Intent(this, MainActivity::class.java).apply {
+                action = Intent.ACTION_VIEW
+                data = Uri.parse(url)
+                addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            }
+        )
+    }
+
     private fun downloadFromClipboard() {
         val rawText = clipboardText()
         val magnet = TorrentLinkParser.extractMagnetUri(rawText)
@@ -593,15 +603,20 @@ open class DownloadsActivity :FluxGetActivity(), OverlayHostActivity, SnackbarHo
             uiState.torrentPreviewRequest = TorrentPreviewRequest(sourceUri = magnet)
             return
         }
-        val matchedYtFb = YtFbUrlMatcher.extract(rawText)
-        if (matchedYtFb != null) {
+        val matchedYt = YtFbUrlMatcher.extractYouTube(rawText)
+        if (matchedYt != null) {
             val ua = runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull().orEmpty()
             uiState.ytDlpPickerRequest = YtDlpPickerRequest(
-                url = matchedYtFb.url,
+                url = matchedYt.url,
                 cookies = "",
                 userAgent = ua,
-                referer = matchedYtFb.url
+                referer = matchedYt.url
             )
+            return
+        }
+        val matchedFbTt = YtFbUrlMatcher.extractFacebookOrTikTok(rawText)
+        if (matchedFbTt != null) {
+            openUrlInBrowser(matchedFbTt.url)
             return
         }
         val url = rawText?.let { CLIPBOARD_LINK_REGEX.find(it)?.value?.trimEnd('.', ',', ';', ':', '!', '?') }
@@ -667,7 +682,13 @@ open class DownloadsActivity :FluxGetActivity(), OverlayHostActivity, SnackbarHo
         }
         val explicitYtDlp = intent.getStringExtra(EXTRA_YTDLP_URL)
         if (!explicitYtDlp.isNullOrBlank()) {
-            val matched = YtFbUrlMatcher.extract(explicitYtDlp)
+            val matchedFbTt = YtFbUrlMatcher.extractFacebookOrTikTok(explicitYtDlp)
+            if (matchedFbTt != null) {
+                intent.removeExtra(EXTRA_YTDLP_URL)
+                openUrlInBrowser(matchedFbTt.url)
+                return
+            }
+            val matched = YtFbUrlMatcher.extractYouTube(explicitYtDlp)
             val resolvedUrl = matched?.url ?: explicitYtDlp
             val ua = intent.getStringExtra(EXTRA_YTDLP_USER_AGENT).orEmpty()
                 .ifBlank { runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull().orEmpty() }
@@ -683,18 +704,23 @@ open class DownloadsActivity :FluxGetActivity(), OverlayHostActivity, SnackbarHo
         }
         if (intent.action == Intent.ACTION_SEND) {
             val sharedText = runCatching { intent.getStringExtra(Intent.EXTRA_TEXT) }.getOrNull()
-            val matched = YtFbUrlMatcher.extract(sharedText)
-            if (matched != null) {
+            val matchedYt = YtFbUrlMatcher.extractYouTube(sharedText)
+            if (matchedYt != null) {
                 val incoming = parseIncomingDownload(intent)
                 val ua = incoming?.session?.userAgent.orEmpty()
                     .ifBlank { runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull().orEmpty() }
-                val referer = incoming?.session?.referer.orEmpty().ifBlank { matched.url }
+                val referer = incoming?.session?.referer.orEmpty().ifBlank { matchedYt.url }
                 uiState.ytDlpPickerRequest = YtDlpPickerRequest(
-                    url = matched.url,
+                    url = matchedYt.url,
                     cookies = "",
                     userAgent = ua,
                     referer = referer
                 )
+                return
+            }
+            val matchedFbTt = YtFbUrlMatcher.extractFacebookOrTikTok(sharedText)
+            if (matchedFbTt != null) {
+                openUrlInBrowser(matchedFbTt.url)
                 return
             }
         }
@@ -708,17 +734,22 @@ open class DownloadsActivity :FluxGetActivity(), OverlayHostActivity, SnackbarHo
             uiState.torrentPreviewRequest = TorrentPreviewRequest(sourceUri = incoming.url)
             return
         }
-        val matchedIncoming = YtFbUrlMatcher.extract(incoming.url)
-        if (matchedIncoming != null) {
+        val matchedIncomingYt = YtFbUrlMatcher.extractYouTube(incoming.url)
+        if (matchedIncomingYt != null) {
             val ua = incoming.session?.userAgent.orEmpty()
                 .ifBlank { runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull().orEmpty() }
-            val referer = incoming.session?.referer.orEmpty().ifBlank { matchedIncoming.url }
+            val referer = incoming.session?.referer.orEmpty().ifBlank { matchedIncomingYt.url }
             uiState.ytDlpPickerRequest = YtDlpPickerRequest(
-                url = matchedIncoming.url,
+                url = matchedIncomingYt.url,
                 cookies = "",
                 userAgent = ua,
                 referer = referer
             )
+            return
+        }
+        val matchedIncomingFbTt = YtFbUrlMatcher.extractFacebookOrTikTok(incoming.url)
+        if (matchedIncomingFbTt != null) {
+            openUrlInBrowser(matchedIncomingFbTt.url)
             return
         }
         uiState.manualDownloadPrefillUrl = incoming.url

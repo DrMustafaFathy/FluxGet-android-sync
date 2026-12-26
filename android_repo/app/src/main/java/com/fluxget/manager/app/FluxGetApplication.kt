@@ -6,29 +6,27 @@ import android.content.Context
 import android.os.Bundle
 import androidx.appcompat.app.AppCompatDelegate
 import androidx.preference.PreferenceManager
-import com.fluxget.manager.browser.network.NetworkSwitchMonitor
 import com.fluxget.manager.crash.CrashHandler
-import com.fluxget.manager.downloads.DownloadNotificationHelper
+import com.fluxget.manager.settings.datasaver.DataSaverMode
+import com.fluxget.manager.util.LocaleHelper
+import com.fluxget.manager.ui.theme.SystemDarkState
+import com.fluxget.manager.util.loadMeasurementSystemPreference
+import java.lang.ref.WeakReference
+import com.fluxget.manager.ui.theme.AppearancePrefs
+import com.fluxget.manager.util.get
+import com.fluxget.manager.browser.network.NetworkSwitchMonitor
 import com.fluxget.manager.downloads.FluxGetDownloadManager
+import com.fluxget.manager.downloads.LiveDownloadCard
 import com.fluxget.manager.downloads.torrent.TorrentEngine
 import com.fluxget.manager.downloads.ytdlp.YtDlpEngine
 import com.fluxget.manager.privacy.PrivacyGuard
-import com.fluxget.manager.settings.datasaver.DataSaverMode
-import com.fluxget.manager.ui.theme.AppearancePrefs
-import com.fluxget.manager.ui.theme.SystemDarkState
-import com.fluxget.manager.util.LocaleHelper
-import com.fluxget.manager.util.get
-import com.fluxget.manager.util.loadMeasurementSystemPreference
 import com.fluxget.manager.widget.DownloadsWidgetUpdater
 import com.fluxget.manager.widget.SearchWidgetUpdater
-import java.lang.ref.WeakReference
 
 class FluxGetApplication : Application() {
 
     private var _currentActivity: WeakReference<Activity>? = null
     val currentActivity: Activity? get() = _currentActivity?.get()
-    private var startedActivityCount = 0
-    private var aliveActivityCount = 0
 
     override fun attachBaseContext(base: Context) {
         super.attachBaseContext(LocaleHelper.wrapContext(base))
@@ -48,16 +46,11 @@ class FluxGetApplication : Application() {
         FluxGetDownloadManager.init(this)
         YtDlpEngine.initAsync(this)
         TorrentEngine.warmUpAsync(this)
+        var startedActivities = 0
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
-                aliveActivityCount++
-            }
+            override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
             override fun onActivityStarted(activity: Activity) {
-                val wasBackground = startedActivityCount == 0
-                startedActivityCount++
-                if (wasBackground) {
-                    DownloadNotificationHelper.onAppOpened(this@FluxGetApplication)
-                }
+                if (startedActivities++ == 0) LiveDownloadCard.onAppOpened(this@FluxGetApplication)
             }
             override fun onActivityResumed(activity: Activity) {
                 _currentActivity = WeakReference(activity)
@@ -66,15 +59,12 @@ class FluxGetApplication : Application() {
                 if (_currentActivity?.get() === activity) _currentActivity = null
             }
             override fun onActivityStopped(activity: Activity) {
-                startedActivityCount = (startedActivityCount - 1).coerceAtLeast(0)
+                startedActivities = (startedActivities - 1).coerceAtLeast(0)
+                if (startedActivities == 0) LiveDownloadCard.onAppBackgrounded(this@FluxGetApplication)
             }
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
             override fun onActivityDestroyed(activity: Activity) {
-                aliveActivityCount = (aliveActivityCount - 1).coerceAtLeast(0)
                 if (_currentActivity?.get() === activity) _currentActivity = null
-                if (aliveActivityCount == 0 && activity.isFinishing && !activity.isChangingConfigurations) {
-                    DownloadNotificationHelper.onAppClosed(this@FluxGetApplication)
-                }
             }
         })
     }

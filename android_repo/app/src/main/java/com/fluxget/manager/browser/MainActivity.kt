@@ -791,9 +791,14 @@ open class MainActivity : FluxGetActivity(), OverlayHostActivity, SnackbarHostAc
             showTorrentPreview(sharedMagnet)
             return true
         }
-        val matched = YtFbUrlMatcher.extract(sharedText) ?: return false
-        val ua = runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull().orEmpty()
-        DownloadsActivity.openYtDlpPicker(this, matched.url, "", ua, matched.url)
+        val matchedYt = YtFbUrlMatcher.extractYouTube(sharedText)
+        if (matchedYt != null) {
+            val ua = runCatching { WebSettings.getDefaultUserAgent(this) }.getOrNull().orEmpty()
+            DownloadsActivity.openYtDlpPicker(this, matchedYt.url, "", ua, matchedYt.url)
+            return true
+        }
+        val matchedFbTt = YtFbUrlMatcher.extractFacebookOrTikTok(sharedText) ?: return false
+        openNewTab(isIncognito = false, url = matchedFbTt.url, openedExternally = true)
         return true
     }
 

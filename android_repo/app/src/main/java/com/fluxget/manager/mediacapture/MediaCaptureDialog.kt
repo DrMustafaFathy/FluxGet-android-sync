@@ -75,7 +75,7 @@ fun MediaCaptureDialog(
     val activeContext by MediaCaptureStore.observeActiveContext(tabId).collectAsState()
     val pageUrl = activeContext?.pageUrl?.takeIf { it.isNotBlank() } ?: MediaCaptureStore.pageUrlFor(tabId)
     val detectedItems = remember(rawItems, pageUrl, activeContext) {
-        FacebookMediaFilter.filter(rawItems, pageUrl, activeContext)
+        MediaCapturePostDedupe.dedupe(FacebookMediaFilter.filter(rawItems, pageUrl, activeContext))
     }
     val prefs = remember { PreferenceManager.getDefaultSharedPreferences(context) }
     var convertTsToMp4 by remember { mutableStateOf(prefs[MediaCapturePrefs.CONVERT_TS_TO_MP4]) }

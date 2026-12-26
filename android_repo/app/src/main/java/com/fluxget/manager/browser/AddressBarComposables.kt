@@ -82,6 +82,7 @@ import com.fluxget.manager.browser.toolbar.searchBarShape
 import com.fluxget.manager.downloads.ytdlp.YtDlpPrefetchManager
 import com.fluxget.manager.downloads.ytdlp.YtDlpPrefetchState
 import com.fluxget.manager.mediacapture.FacebookMediaFilter
+import com.fluxget.manager.mediacapture.MediaCapturePostDedupe
 import com.fluxget.manager.mediacapture.MediaCaptureStore
 import com.fluxget.manager.mediacapture.PageMediaIdentity
 import com.fluxget.manager.profiles.ProfileToolbarButton
@@ -144,7 +145,7 @@ internal fun AddressBarRow(
             ?: MediaCaptureStore.pageUrlFor(activeTabId)
             ?: addressBarText
         remember(items, pageUrl, activeContext) {
-            FacebookMediaFilter.filter(items, pageUrl, activeContext).size
+            MediaCapturePostDedupe.dedupe(FacebookMediaFilter.filter(items, pageUrl, activeContext)).size
         }
     } else 0
     val ytPrefetchState by if (isMediaCaptureEnabled && activeTabId != null) {

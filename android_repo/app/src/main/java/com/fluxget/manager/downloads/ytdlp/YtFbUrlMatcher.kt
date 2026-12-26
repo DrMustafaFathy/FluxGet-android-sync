@@ -113,6 +113,16 @@ object YtFbUrlMatcher {
         return null
     }
 
+    /**
+     * Matches only platforms routed through yt-dlp (YouTube).
+     * Facebook and TikTok are handled via browser Media Capture.
+     */
+    fun extractYouTube(rawText: String?): MatchedMediaUrl? =
+        extract(rawText)?.takeIf { it.platform == MediaPlatform.YOUTUBE }
+
+    fun extractFacebookOrTikTok(rawText: String?): MatchedMediaUrl? =
+        extract(rawText)?.takeIf { it.platform == MediaPlatform.FACEBOOK || it.platform == MediaPlatform.TIKTOK }
+
     private fun parseCandidate(candidate: String): MatchedMediaUrl? {
         val uri = try {
             URI(candidate)

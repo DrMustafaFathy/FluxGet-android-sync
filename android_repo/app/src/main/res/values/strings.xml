@@ -1741,6 +1741,10 @@
     <string name="download_metered_warning_message">Unmetered Only is enabled, but you\'re connected to a metered network. Do you want to use metered network to download this file?</string>
     <string name="download_metered_download_now">Download now</string>
     <string name="download_metered_wait_unmetered">Wait</string>
+    <string name="download_status_downloading_label">Downloading</string>
+    <string name="live_card_prev">Previous download</string>
+    <string name="live_card_next">Next download</string>
+    <string name="live_card_close">Close notification</string>
     <string name="action_download_anyway">Download anyway</string>
     <string name="download_conflict_title">File already exists</string>
     <string name="download_conflict_add_duplicate">Add duplicate</string>
@@ -3153,11 +3157,4 @@
     <string name="grabber_min_size_any">Any size</string>
     <string name="grabber_min_size_hint">Files with an unknown size always stay visible.</string>
     <string name="grabber_no_match_filters_hint">Turn on more file types, clear the search or adjust the filters.</string>
-    <string name="download_island_prev">Previous download</string>
-    <string name="download_island_next">Next download</string>
-    <string name="download_island_close">Dismiss dynamic island</string>
-    <string name="download_island_toggle_pause">Pause download</string>
-    <string name="download_island_toggle_resume">Resume download</string>
-    <string name="download_island_position">%1$d/%2$d</string>
-    <string name="download_island_live_next">Next</string>
 </resources>

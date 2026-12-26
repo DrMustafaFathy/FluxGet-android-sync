@@ -1768,6 +1768,10 @@
     <string name="download_metered_warning_message">خيار «الشبكات غير المقيّدة فقط» مفعّل، لكنك متصل بشبكة محدودة. هل تريد استخدام الشبكة المحدودة لتنزيل هذا الملف؟</string>
     <string name="download_metered_download_now">التحميل الآن</string>
     <string name="download_metered_wait_unmetered">الانتظار</string>
+    <string name="download_status_downloading_label">جارٍ التحميل</string>
+    <string name="live_card_prev">التحميل السابق</string>
+    <string name="live_card_next">التحميل التالي</string>
+    <string name="live_card_close">إغلاق الإشعار</string>
     <string name="action_download_anyway">التنزيل على أي حال</string>
     <string name="download_conflict_title">الملف موجود بالفعل</string>
     <string name="download_conflict_add_duplicate">إضافة نسخة مكررة</string>
@@ -3157,11 +3161,4 @@
     <string name="grabber_min_size_any">أي حجم</string>
     <string name="grabber_min_size_hint">تبقى الملفات ذات الحجم غير المعروف ظاهرة دائمًا.</string>
     <string name="grabber_no_match_filters_hint">فعّل المزيد من أنواع الملفات أو امسح البحث أو عدّل عوامل التصفية.</string>
-    <string name="download_island_prev">التحميل السابق</string>
-    <string name="download_island_next">التحميل التالي</string>
-    <string name="download_island_close">إغلاق الجزيرة الديناميكية</string>
-    <string name="download_island_toggle_pause">إيقاف التحميل مؤقتًا</string>
-    <string name="download_island_toggle_resume">استئناف التحميل</string>
-    <string name="download_island_position">%1$d/%2$d</string>
-    <string name="download_island_live_next">التالي</string>
 </resources>

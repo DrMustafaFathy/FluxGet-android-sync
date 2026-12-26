@@ -313,10 +313,10 @@ class GrabberActivity : FluxGetActivity(), SnackbarHostActivity, ConfirmDialogHo
             uiState.url = url
             uiState.title = ""
         }
-        val matchedYtFb = YtFbUrlMatcher.extract(url)
-        if (matchedYtFb != null) {
+        val matchedYt = YtFbUrlMatcher.extractYouTube(url)
+        if (matchedYt != null) {
             cancelScan()
-            ytDlpPickerUrl = matchedYtFb.url
+            ytDlpPickerUrl = matchedYt.url
             return
         }
         startScan()

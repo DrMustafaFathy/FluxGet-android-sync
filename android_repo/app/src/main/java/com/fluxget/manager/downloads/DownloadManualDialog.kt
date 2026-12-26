@@ -322,17 +322,24 @@ fun DownloadManualDialog(
             activity.uiState.manualDownloadDialogOpen = false
             return
         }
-        val matchedYtFb = YtFbUrlMatcher.extract(typed)
-        if (matchedYtFb != null) {
+        val matchedYt = YtFbUrlMatcher.extractYouTube(typed)
+        if (matchedYt != null) {
             urlError = null
             val ua = runCatching { WebSettings.getDefaultUserAgent(context) }.getOrNull().orEmpty()
             activity.uiState.ytDlpPickerRequest = YtDlpPickerRequest(
-                url = matchedYtFb.url,
+                url = matchedYt.url,
                 cookies = "",
                 userAgent = ua,
-                referer = matchedYtFb.url
+                referer = matchedYt.url
             )
             activity.uiState.manualDownloadDialogOpen = false
+            return
+        }
+        val matchedFbTt = YtFbUrlMatcher.extractFacebookOrTikTok(typed)
+        if (matchedFbTt != null) {
+            urlError = null
+            activity.uiState.manualDownloadDialogOpen = false
+            activity.openUrlInBrowser(matchedFbTt.url)
             return
         }
         if (!URLUtil.isValidUrl(typed)) {
@@ -432,17 +439,24 @@ fun DownloadManualDialog(
             activity.uiState.manualDownloadDialogOpen = false
             return
         }
-        val matchedYtFb = YtFbUrlMatcher.extract(raw)
-        if (matchedYtFb != null) {
+        val matchedYt = YtFbUrlMatcher.extractYouTube(raw)
+        if (matchedYt != null) {
             urlError = null
             val ua = runCatching { WebSettings.getDefaultUserAgent(context) }.getOrNull().orEmpty()
             activity.uiState.ytDlpPickerRequest = YtDlpPickerRequest(
-                url = matchedYtFb.url,
+                url = matchedYt.url,
                 cookies = "",
                 userAgent = ua,
-                referer = matchedYtFb.url
+                referer = matchedYt.url
             )
             activity.uiState.manualDownloadDialogOpen = false
+            return
+        }
+        val matchedFbTt = YtFbUrlMatcher.extractFacebookOrTikTok(raw)
+        if (matchedFbTt != null) {
+            urlError = null
+            activity.uiState.manualDownloadDialogOpen = false
+            activity.openUrlInBrowser(matchedFbTt.url)
             return
         }
         val extracted = activity.extractClipboardLink(raw)
