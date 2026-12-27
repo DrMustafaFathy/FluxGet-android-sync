@@ -391,6 +391,7 @@ private fun MainActivity.bindTab(tab: BrowserTab) {
     addUserScripts(tab)
     addBackgroundPlaybackScript(tab)
     addVideoTakeoverScript(tab)
+    addAdBlockScript(tab)
     val isActive = { tabManager.activeTab?.id == tab.id }
     tab.webView.webViewClient = FluxGetWebViewClient(
         prefs = prefs,

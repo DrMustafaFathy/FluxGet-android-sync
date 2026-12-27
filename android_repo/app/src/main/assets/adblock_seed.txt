@@ -1,8 +1,9 @@
-# Pre-bundled AdBlock Seed List (ported from Omni Browser)
-# High-frequency ad networks, tracking domains, popunders, and adult ad servers
+# Pre-bundled AdBlock Seed List (offline instant blocking)
+# High-frequency ad networks, tracking domains, popunders, and streaming ad servers
 
 # Google Ads & Analytics
 doubleclick.net
+2mdn.net
 googlesyndication.com
 googleadservices.com
 adservice.google.com
@@ -13,9 +14,11 @@ google-analytics.com
 analytics.google.com
 stats.g.doubleclick.net
 admob.com
+fundingchoicesmessages.google.com
 
 # Major Ad Exchanges & Networks
 adnxs.com
+adnxs-simple.com
 ib.adnxs.com
 secure.adnxs.com
 rubiconproject.com
@@ -55,6 +58,9 @@ revcontent.com
 trends.revcontent.com
 mgid.com
 servserv.mgid.com
+adskeeper.com
+adskeeper.co.uk
+idealmedia.io
 zergnet.com
 adroll.com
 d.adroll.com
@@ -73,6 +79,15 @@ adjust.com
 branch.io
 kochava.com
 singular.net
+a-ads.com
+doubleverify.com
+adsafeprotected.com
+trafficstars.com
+twinred.com
+adspyglass.com
+kadam.net
+acint.net
+advertica.com
 
 # Tracking & Telemetry
 hotjar.com
@@ -112,7 +127,12 @@ propellerads.com
 ad.propellerads.com
 proparm.com
 onclickalgo.com
+onclickmax.com
+onclickperformance.com
+onclickprediction.com
+onclicksuper.com
 monetag.com
+al5sm.com
 hilltopads.com
 hilltopads.net
 clickadu.com
@@ -120,12 +140,18 @@ richpush.co
 evadav.com
 galaksion.com
 adsterra.com
+highcpmgate.com
+highperformanceformat.com
+profitablegatecpm.com
+effectivegatecpm.com
+topcreativeformat.com
 rollerads.com
 revenuehits.com
 infolinks.com
 bidvertiser.com
 yllix.com
 adcash.com
+pubadx.one
 pushassist.com
 pushwoosh.com
 pushalert.co
@@ -134,8 +160,9 @@ onepush.com
 izooto.com
 pushground.com
 pushroll.com
+popunder.ru
 
-# Adult Ad Networks & Popunders
+# Adult & Streaming Ad Networks / Popunders
 exoclick.com
 syndication.exoclick.com
 ads.exoclick.com
@@ -143,7 +170,10 @@ main.exoclick.com
 static.exoclick.com
 exdynsrv.com
 magsrv.com
+a.magsrv.com
+s.magsrv.com
 realsrv.com
+syndication.realsrv.com
 wtp101.com
 etahub.com
 trafficjunky.com

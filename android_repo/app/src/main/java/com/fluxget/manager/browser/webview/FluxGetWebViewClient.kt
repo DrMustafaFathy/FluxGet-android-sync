@@ -18,6 +18,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.WebViewFeature
 import com.fluxget.manager.R
 import com.fluxget.manager.browser.adblock.AdBlockManager
 import com.fluxget.manager.browser.dialogs.HttpAuthRequest
@@ -134,8 +135,10 @@ class FluxGetWebViewClient(
             it.syncHistoryState()
             it.translator.onPageStarted(url)
         }
-        if (isWebContentUrl(url) && AdBlockManager.isMasterEnabled(view.context.applicationContext)) {
-            val stealthJs = AdBlockManager.getStealthDefuserJs()
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
+            isWebContentUrl(url) && AdBlockManager.isMasterEnabled(view.context.applicationContext)
+        ) {
+            val stealthJs = AdBlockManager.getDocumentStartJs()
             if (stealthJs.isNotEmpty()) view.evaluateJavascript(stealthJs, null)
         }
         if (isActive()) onPageStartedCallback(url)
@@ -150,7 +153,9 @@ class FluxGetWebViewClient(
         MediaCaptureStore.updatePageUrl(tabId, url)
         onMediaNavigationChanged(tabId, url, isActive())
         onTabUrlUpdatedCallback(view, url)
-        if (isWebContentUrl(url) && AdBlockManager.isMasterEnabled(view.context.applicationContext)) {
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT) &&
+            isWebContentUrl(url) && AdBlockManager.isMasterEnabled(view.context.applicationContext)
+        ) {
             val injectionJs = AdBlockManager.getPageInjectionJs()
             if (injectionJs.isNotEmpty()) view.evaluateJavascript(injectionJs, null)
         }
@@ -210,6 +215,10 @@ class FluxGetWebViewClient(
         }
 
         if (request.isForMainFrame && !request.isRedirect && request.hasGesture() && onLeaveLinkScope(uri.toString())) return true
+
+        if (request.isForMainFrame && AdBlockManager.shouldBlockNavigation(view.context.applicationContext, view.url, uri.toString())) {
+            return true
+        }
 
         if (request.isForMainFrame && request.method.equals("GET", ignoreCase = true)) {
             DataSaverCacheMode.prepare(view.context.applicationContext, prefs, view, uri.toString(), isIncognito())

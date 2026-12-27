@@ -169,6 +169,7 @@ open class MainActivity : FluxGetActivity(), OverlayHostActivity, SnackbarHostAc
     internal val userScriptHandlers = mutableMapOf<String, ScriptHandler>()
     internal val backgroundPlaybackScriptHandlers = mutableMapOf<String, ScriptHandler>()
     internal val videoTakeoverScriptHandlers = mutableMapOf<String, ScriptHandler>()
+    internal val adBlockScriptHandlers = mutableMapOf<String, ScriptHandler>()
     internal var appliedVideoTakeoverKey: String? = null
     internal var videoPipReceiver: BroadcastReceiver? = null
     internal var fullscreenWebView: WebView? = null

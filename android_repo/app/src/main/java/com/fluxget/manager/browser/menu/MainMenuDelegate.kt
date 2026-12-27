@@ -10,6 +10,7 @@ import com.fluxget.manager.bookmarks.BookmarkManager
 import com.fluxget.manager.bookmarks.BookmarksActivity
 import com.fluxget.manager.browser.MainActivity
 import com.fluxget.manager.browser.adblock.AdBlockManager
+import com.fluxget.manager.browser.delegates.applyAdBlockSettings
 import com.fluxget.manager.browser.delegates.applyDataSaverSiteState
 import com.fluxget.manager.browser.delegates.exitFluxGet
 import com.fluxget.manager.browser.delegates.navGoBack
@@ -346,6 +347,7 @@ private fun MainActivity.toggleWebsiteBlocker() {
 
 private fun MainActivity.toggleAdBlocker() {
     val enabled = AdBlockManager.toggleMasterEnabled(this)
+    applyAdBlockSettings()
     Toast.makeText(
         this,
         if (enabled) R.string.ad_blocker_enabled_toast else R.string.ad_blocker_disabled_toast,

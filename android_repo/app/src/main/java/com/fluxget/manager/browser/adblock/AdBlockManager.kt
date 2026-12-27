@@ -34,11 +34,19 @@ data class AdBlockProvider(
     var lastUpdated: Long = 0L
 )
 
+data class ParsedFilterList(
+    val domains: List<String>,
+    val domainPathRules: Map<String, List<String>>,
+    val cosmeticSelectors: List<String>
+)
+
 /**
- * WebView-compatible Ad Blocker ported from Omni Browser.
- * Supports instant offline blocking via `assets/adblock_seed.txt`, background
- * filter-list sync (EasyList, AdGuard, uBlock Unbreak, Peter Lowe, Fanboy Social),
- * cosmetic element hiding CSS, and stealth anti-adblock overlay defusing.
+ * Multi-layer WebView Ad & Popup Blocker:
+ * 1. Offline seed domains + auto-synced EasyList / AdGuard / Popups / HaGeZi Pro Mini / Liste AR
+ * 2. O(1) domain + host-scoped URL path rules + first-party ad/popunder path blocking
+ * 3. Popup & click-hijack navigation blocking (`shouldBlockPopup` / `shouldBlockNavigation`)
+ * 4. Accurate MIME responses (JS / CSS / 1x1 transparent GIF / HTML) to reduce breakage & detection
+ * 5. Document-start stealth anti-adblock defuser + invisible click-trap killer + cosmetic CSS
  */
 object AdBlockManager {
 
@@ -48,16 +56,30 @@ object AdBlockManager {
     private const val KEY_TOTAL_BLOCKED = "total_blocked"
     private const val KEY_PROVIDERS_JSON = "providers_json"
     private const val CONNECT_TIMEOUT_MS = 15_000
-    private const val READ_TIMEOUT_MS = 15_000
+    private const val READ_TIMEOUT_MS = 20_000
     private const val BLOCKED_PERSIST_INTERVAL = 25L
+    private const val STALE_CACHE_MS = 24L * 60L * 60L * 1000L
+    private const val MAX_PATH_RULES_PER_LIST = 6_000
+    private const val MAX_COSMETIC_SELECTORS_PER_LIST = 1_500
+    private const val MAX_TOTAL_COSMETIC_SELECTORS = 2_500
 
     private val DOMAIN_REGEX = Regex("^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63}$")
     private val IPV4_REGEX = Regex("^\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$")
     private val WHITESPACE_REGEX = Regex("\\s+")
+    private val SEARCH_SHOPPING_REGIONAL_REGEX =
+        Regex("^(?:www\\.)?(google|amazon|yahoo|yandex)\\.[a-z]{2,3}(?:\\.[a-z]{2})?$")
 
-    // Immune domains are ONLY for search engines, knowledge bases, and essential infrastructure
-    // that should never be whole-domain-blocked by filter list parsing.
-    // Social media platforms are deliberately EXCLUDED so their tracking subdomains remain blockable.
+    // 1x1 transparent GIF so blocked ad images never show broken icons or trip image error probes
+    private val TRANSPARENT_GIF: ByteArray = byteArrayOf(
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00,
+        0x80.toByte(), 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(),
+        0x21, 0xF9.toByte(), 0x04, 0x01, 0x00, 0x00, 0x00, 0x00,
+        0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+        0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B
+    )
+    private val EMPTY_JS_BYTES: ByteArray = "/* */".toByteArray(Charsets.UTF_8)
+    private val EMPTY_HTML_BYTES: ByteArray = "<!doctype html><html><head></head><body></body></html>".toByteArray(Charsets.UTF_8)
+
     private val IMMUNE_ROOT_DOMAINS = setOf(
         // Search engines
         "google.com", "bing.com", "duckduckgo.com", "yahoo.com", "baidu.com", "yandex.com", "yandex.ru",
@@ -67,8 +89,9 @@ object AdBlockManager {
         // Essential platforms
         "youtube.com", "youtu.be", "spotify.com", "amazon.com", "apple.com", "icloud.com",
         "microsoft.com", "live.com", "office.com", "outlook.com", "github.com", "gitlab.com",
-        // Infrastructure
-        "cloudflare.com", "mozilla.org", "android.com"
+        // Payment / Auth / Captcha / Infrastructure
+        "cloudflare.com", "mozilla.org", "android.com", "paypal.com", "stripe.com",
+        "hcaptcha.com", "recaptcha.net", "arkoselabs.com", "funcaptcha.com", "geetest.com"
     )
 
     private val ESSENTIAL_AUTH_HOSTS = setOf(
@@ -79,13 +102,109 @@ object AdBlockManager {
         "appleid.apple.com",
         "login.microsoftonline.com",
         "login.live.com",
-        "github.com"
+        "github.com",
+        "challenges.cloudflare.com"
     )
 
-    private val SEARCH_SHOPPING_REGIONAL_REGEX =
-        Regex("^(?:www\\.)?(google|amazon|yahoo|yandex)\\.[a-z]{2,3}(?:\\.[a-z]{2})?$")
+    // High-confidence ad/popunder sub-resource paths (applied safely on non-immune hosts)
+    private val FIRST_PARTY_AD_PATH_HINTS = listOf(
+        "/pagead/",
+        "/popunder",
+        "/clickunder",
+        "/adsbygoogle.js",
+        "/adserver/",
+        "/ads/banner",
+        "/banner_ads/",
+        "/prebid.js",
+        "/pop.js",
+        "/popads.",
+        "/ad-script",
+        "/admanager/",
+        "/vast.xml",
+        "/vast/",
+        "/afu.php",
+        "/apu.php",
+        "/interstitial.js",
+        "/directlink"
+    )
+
+    // High-confidence popup/redirect URL hints when triggered cross-origin
+    private val CROSS_ORIGIN_POPUP_PATH_HINTS = listOf(
+        "/popunder",
+        "/clickunder",
+        "/afu.php",
+        "/apu.php",
+        "/aclick",
+        "/adclick",
+        "/click.php?",
+        "/pop.php",
+        "/redirect.php?url=",
+        "/smartlink",
+        "/directlink"
+    )
+
+    private val CROSS_ORIGIN_POPUP_QUERY_HINTS = listOf(
+        "zoneid=",
+        "popunder=",
+        "clickunder=",
+        "adzone=",
+        "bng_id=",
+        "subid1="
+    )
+
+    private val BASE_COSMETIC_SELECTORS = listOf(
+        "[id*=\"google_ads\"]",
+        "[class*=\"google-auto-placed\"]",
+        "[id^=\"div-gpt-ad\"]",
+        "[id*=\"taboola\"]",
+        "[id*=\"outbrain\"]",
+        "[class*=\"ad-slot\"]",
+        "[class*=\"ad-banner\"]",
+        "[class*=\"ad-container\"]",
+        "[class*=\"ad-wrapper\"]",
+        "[class*=\"ads-wrapper\"]",
+        "[class*=\"adbox\"]",
+        "[class*=\"adsbox\"]",
+        "[class*=\"sponsored-post\"]",
+        "[class*=\"sticky-ad\"]",
+        "[class*=\"floating-ad\"]",
+        "[class*=\"interstitial-ad\"]",
+        "[class*=\"popup-ad\"]",
+        "[id*=\"popup-ad\"]",
+        "[src*=\"doubleclick.net\"]",
+        "[src*=\"googlesyndication.com\"]",
+        "iframe[src*=\"doubleclick\"]",
+        "iframe[src*=\"googlesyndication\"]",
+        "iframe[src*=\"exoclick\"]",
+        "iframe[src*=\"trafficjunky\"]",
+        "iframe[src*=\"juicyads\"]",
+        "iframe[src*=\"adsterra\"]",
+        ".outbrain_widget",
+        ".taboola-container",
+        ".adsbygoogle",
+        ".mgbox",
+        ".mgline"
+    )
+
+    private val JS_EXTS = listOf(".js", ".mjs", ".cjs")
+    private val CSS_EXTS = listOf(".css")
+    private val IMG_EXTS = listOf(".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".avif")
 
     val PRESET_PROVIDERS = listOf(
+        AdBlockProvider(
+            id = "hagezi_pro_mini",
+            name = "HaGeZi Multi PRO Mini (Ads, Trackers & Popups)",
+            url = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.mini.txt",
+            isPreset = true,
+            isEnabled = true
+        ),
+        AdBlockProvider(
+            id = "adguard_popups",
+            name = "AdGuard Popups Filter",
+            url = "https://filters.adtidy.org/extension/chromium/filters/19.txt",
+            isPreset = true,
+            isEnabled = true
+        ),
         AdBlockProvider(
             id = "easylist_base",
             name = "EasyList Base (Ads & Banners)",
@@ -101,16 +220,16 @@ object AdBlockManager {
             isEnabled = true
         ),
         AdBlockProvider(
-            id = "adguard_anti_adblock",
-            name = "AdGuard Anti-AdBlock Defusers",
+            id = "adguard_annoyances",
+            name = "AdGuard Annoyances & Overlays",
             url = "https://filters.adtidy.org/extension/ublock/filters/14.txt",
             isPreset = true,
             isEnabled = true
         ),
         AdBlockProvider(
-            id = "ublock_unbreak",
-            name = "uBlock Origin Unbreak & Anti-Block",
-            url = "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/unbreak.txt",
+            id = "liste_ar",
+            name = "Liste AR (Arabic Ads)",
+            url = "https://raw.githubusercontent.com/easylist/listear/master/Liste_AR.txt",
             isPreset = true,
             isEnabled = true
         ),
@@ -122,18 +241,18 @@ object AdBlockManager {
             isEnabled = true
         ),
         AdBlockProvider(
-            id = "steven_black",
-            name = "Steven Black Unified Hosts",
-            url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
-            isPreset = true,
-            isEnabled = false
-        ),
-        AdBlockProvider(
             id = "fanboy_social",
             name = "Fanboy Social Tracking Blocker",
             url = "https://easylist.to/easylist/fanboy-social.txt",
             isPreset = true,
             isEnabled = true
+        ),
+        AdBlockProvider(
+            id = "steven_black",
+            name = "Steven Black Unified Hosts",
+            url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+            isPreset = true,
+            isEnabled = false
         )
     )
 
@@ -143,6 +262,10 @@ object AdBlockManager {
     private val syncingFlag = AtomicBoolean(false)
     private val blockedCounter = AtomicLong(0L)
     private val blockedDomains: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val domainPathRules: ConcurrentHashMap<String, List<String>> = ConcurrentHashMap()
+    @Volatile private var cachedCosmeticSelectors: List<String> = BASE_COSMETIC_SELECTORS
+    @Volatile private var cachedCosmeticCss: String = buildCosmeticCss(BASE_COSMETIC_SELECTORS)
+    @Volatile private var cachedDocumentStartJs: String = ""
 
     @Volatile private var scope: CoroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -170,9 +293,8 @@ object AdBlockManager {
             _masterEnabled.value = sp.getBoolean(KEY_MASTER_ENABLED, true)
             blockedCounter.set(sp.getLong(KEY_TOTAL_BLOCKED, 0L))
             loadProviders(sp)
-            // Load seed list synchronously only if disk cache is missing? No — keep main thread instant.
             scope.launch {
-                reloadBlockedDomainsFromCache(ctx)
+                reloadRulesFromCache(ctx)
             }
         } else if (appContext == null) {
             appContext = ctx
@@ -197,7 +319,7 @@ object AdBlockManager {
         _masterEnabled.value = enabled
         prefs?.edit()?.putBoolean(KEY_MASTER_ENABLED, enabled)?.apply()
         if (enabled && blockedDomains.isEmpty()) {
-            scope.launch { reloadBlockedDomainsFromCache(ctx) }
+            scope.launch { reloadRulesFromCache(ctx) }
         }
     }
 
@@ -226,7 +348,7 @@ object AdBlockManager {
         _masterEnabled.value = sp.getBoolean(KEY_MASTER_ENABLED, true)
         blockedCounter.set(sp.getLong(KEY_TOTAL_BLOCKED, 0L))
         loadProviders(sp)
-        scope.launch { reloadBlockedDomainsFromCache(ctx) }
+        scope.launch { reloadRulesFromCache(ctx) }
     }
 
     fun toggleProvider(id: String, enabled: Boolean) {
@@ -236,7 +358,7 @@ object AdBlockManager {
         _providers.value = updated
         saveProviders()
         val ctx = appContext ?: return
-        scope.launch { reloadBlockedDomainsFromCache(ctx) }
+        scope.launch { reloadRulesFromCache(ctx) }
     }
 
     fun addCustomProvider(name: String, url: String) {
@@ -259,26 +381,34 @@ object AdBlockManager {
         val provider = _providers.value.find { it.id == id } ?: return
         if (provider.isPreset) return
 
-        val cacheFile = File(ctx.cacheDir, "adblock_${provider.id}.txt")
-        if (cacheFile.exists()) cacheFile.delete()
+        File(ctx.cacheDir, "adblock_${provider.id}.txt").delete()
+        File(ctx.cacheDir, "adblock_paths_${provider.id}.txt").delete()
+        File(ctx.cacheDir, "adblock_css_${provider.id}.txt").delete()
 
         _providers.value = _providers.value.filter { it.id != id }
         saveProviders()
-        scope.launch { reloadBlockedDomainsFromCache(ctx) }
+        scope.launch { reloadRulesFromCache(ctx) }
     }
 
-    fun syncAllProviders() {
+    fun syncAllProviders(onlyStale: Boolean = false) {
         val ctx = appContext ?: return
         if (!syncingFlag.compareAndSet(false, true)) return
         scope.launch {
             _isSyncing.value = true
             try {
-                for (p in _providers.value) {
-                    if (p.isEnabled) {
-                        syncProviderInternal(ctx, p)
-                    }
+                val now = System.currentTimeMillis()
+                val targets = _providers.value.filter { p ->
+                    p.isEnabled && (
+                        !onlyStale ||
+                            !File(ctx.cacheDir, "adblock_${p.id}.txt").exists() ||
+                            (now - p.lastUpdated > STALE_CACHE_MS)
+                        )
                 }
-                reloadBlockedDomainsFromCache(ctx)
+                for (p in targets) {
+                    val synced = syncProviderInternal(ctx, p)
+                    // Apply each list immediately as soon as it finishes downloading
+                    if (synced) reloadRulesFromCache(ctx, allowAutoSync = false)
+                }
             } finally {
                 _isSyncing.value = false
                 syncingFlag.set(false)
@@ -292,7 +422,7 @@ object AdBlockManager {
             _isSyncing.value = true
             try {
                 syncProviderInternal(ctx, provider)
-                reloadBlockedDomainsFromCache(ctx)
+                reloadRulesFromCache(ctx, allowAutoSync = false)
             } finally {
                 _isSyncing.value = false
             }
@@ -300,9 +430,8 @@ object AdBlockManager {
     }
 
     /**
-     * WebView request interception hook.
-     * Only blocks sub-resource requests (`!request.isForMainFrame`) so top-level page
-     * navigations are never blanked accidentally.
+     * WebView sub-resource interception hook.
+     * Supports both `WebViewClient.shouldInterceptRequest` and `ServiceWorkerClientCompat`.
      */
     fun interceptRequest(context: Context, request: WebResourceRequest): WebResourceResponse? {
         if (request.isForMainFrame) return null
@@ -311,23 +440,165 @@ object AdBlockManager {
         val url = request.url ?: return null
         val scheme = url.scheme?.lowercase()
         if (scheme != "http" && scheme != "https") return null
-        val host = url.host ?: return null
+        val host = url.host?.lowercase() ?: return null
 
-        // Rebuild lazily if memory was trimmed under low-memory pressure.
         if (blockedDomains.isEmpty()) {
             loadSeedDomainsFromAssets(ctx, blockedDomains)
         }
 
-        if (!isHostBlocked(host)) return null
+        val path = url.encodedPath?.lowercase().orEmpty()
+        val query = url.encodedQuery?.lowercase().orEmpty()
+        val pathWithQuery = if (query.isEmpty()) path else "$path?$query"
+
+        val blocked = isHostBlocked(host) || shouldBlockSubresourcePath(host, pathWithQuery)
+        if (!blocked) return null
+
         incrementBlockedCount()
-        return WebResourceResponse(
-            "text/plain",
-            "utf-8",
-            200,
-            "OK",
-            emptyMap(),
-            ByteArrayInputStream(ByteArray(0))
-        )
+        return buildEmptyResponse(request, path)
+    }
+
+    /**
+     * Checks whether a popup / new-window URL (`window.open` or `target="_blank"`) should be dropped.
+     * Called even when `isUserGesture == true`, because popunders hijack user clicks!
+     */
+    fun shouldBlockPopup(context: Context, sourceUrl: String?, targetUrl: String?): Boolean {
+        val ctx = ensureInitialized(context)
+        if (!isMasterEnabled) return false
+        if (blockedDomains.isEmpty()) {
+            loadSeedDomainsFromAssets(ctx, blockedDomains)
+        }
+        val blocked = shouldBlockPopupInternal(sourceUrl, targetUrl, isMasterEnabled, blockedDomains, domainPathRules)
+        if (blocked) incrementBlockedCount()
+        return blocked
+    }
+
+    /**
+     * Checks whether a cross-origin top-level redirect (e.g. invisible click overlay or JS redirect)
+     * points to a known ad/popunder host or path.
+     */
+    fun shouldBlockNavigation(context: Context, sourceUrl: String?, targetUrl: String?): Boolean {
+        val ctx = ensureInitialized(context)
+        if (!isMasterEnabled) return false
+        if (blockedDomains.isEmpty()) {
+            loadSeedDomainsFromAssets(ctx, blockedDomains)
+        }
+        val blocked = shouldBlockNavigationInternal(sourceUrl, targetUrl, isMasterEnabled, blockedDomains, domainPathRules)
+        if (blocked) incrementBlockedCount()
+        return blocked
+    }
+
+    internal fun shouldBlockPopupInternal(
+        sourceUrl: String?,
+        targetUrl: String?,
+        masterEnabled: Boolean,
+        domains: Set<String>,
+        pathRules: Map<String, List<String>>
+    ): Boolean {
+        if (!masterEnabled || targetUrl.isNullOrBlank()) return false
+        val targetUri = parseHttpHostPath(targetUrl) ?: return false
+        val targetHost = targetUri.first
+        val targetPathQuery = targetUri.second
+
+        if (isImmuneOrAuth(targetHost)) return false
+        if (isHostBlockedInternal(targetHost, true, domains)) return true
+        if (matchesDomainPathRules(targetHost, targetPathQuery, pathRules)) return true
+
+        val sourceHost = sourceUrl?.let { parseHttpHostPath(it)?.first }
+        val isCrossOrigin = sourceHost != null && baseDomain(sourceHost) != baseDomain(targetHost)
+        if (isCrossOrigin) {
+            if (CROSS_ORIGIN_POPUP_PATH_HINTS.any { targetPathQuery.contains(it) }) return true
+            if (CROSS_ORIGIN_POPUP_QUERY_HINTS.any { targetPathQuery.contains(it) }) return true
+        }
+        return false
+    }
+
+    internal fun shouldBlockNavigationInternal(
+        sourceUrl: String?,
+        targetUrl: String?,
+        masterEnabled: Boolean,
+        domains: Set<String>,
+        pathRules: Map<String, List<String>>
+    ): Boolean {
+        if (!masterEnabled || targetUrl.isNullOrBlank()) return false
+        val targetUri = parseHttpHostPath(targetUrl) ?: return false
+        val targetHost = targetUri.first
+        val targetPathQuery = targetUri.second
+
+        if (isImmuneOrAuth(targetHost)) return false
+        if (isHostBlockedInternal(targetHost, true, domains)) return true
+
+        val sourceHost = sourceUrl?.let { parseHttpHostPath(it)?.first }
+        if (sourceHost != null && baseDomain(sourceHost) != baseDomain(targetHost)) {
+            if (matchesDomainPathRules(targetHost, targetPathQuery, pathRules)) return true
+            if (CROSS_ORIGIN_POPUP_PATH_HINTS.any { targetPathQuery.contains(it) }) return true
+        }
+        return false
+    }
+
+    fun shouldBlockSubresourcePath(host: String, pathWithQuery: String): Boolean {
+        if (!isMasterEnabled || isImmuneOrAuth(host)) return false
+        if (matchesDomainPathRules(host, pathWithQuery, domainPathRules)) return true
+        return FIRST_PARTY_AD_PATH_HINTS.any { pathWithQuery.contains(it) }
+    }
+
+    private fun matchesDomainPathRules(
+        host: String,
+        pathWithQuery: String,
+        pathRules: Map<String, List<String>>
+    ): Boolean {
+        if (pathRules.isEmpty() || pathWithQuery.isEmpty()) return false
+        var current: String? = host.lowercase().trim().removePrefix("www.")
+        while (!current.isNullOrEmpty() && current.contains('.')) {
+            val patterns = pathRules[current]
+            if (patterns != null && patterns.any { pathWithQuery.contains(it) }) {
+                return true
+            }
+            val dotIdx = current.indexOf('.')
+            current = if (dotIdx != -1 && dotIdx + 1 < current.length) {
+                current.substring(dotIdx + 1)
+            } else {
+                null
+            }
+        }
+        return false
+    }
+
+    private fun parseHttpHostPath(rawUrl: String): Pair<String, String>? {
+        val trimmed = rawUrl.trim()
+        val lower = trimmed.lowercase()
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return null
+        return runCatching {
+            val withoutScheme = trimmed.substringAfter("://")
+            val hostPart = withoutScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+                .substringBefore(':').lowercase().removePrefix("www.")
+            if (hostPart.isEmpty()) return null
+            val rest = withoutScheme.substringAfter('/', missingDelimiterValue = "")
+            val pathQuery = if (rest.isEmpty()) "/" else "/${rest.substringBefore('#')}".lowercase()
+            hostPart to pathQuery
+        }.getOrNull()
+    }
+
+    private fun baseDomain(host: String): String {
+        val parts = host.trimEnd('.').removePrefix("www.").split('.')
+        return if (parts.size <= 2) parts.joinToString(".") else parts.takeLast(2).joinToString(".")
+    }
+
+    private fun buildEmptyResponse(request: WebResourceRequest, path: String): WebResourceResponse {
+        val headers = request.requestHeaders
+        val dest = headers?.entries?.firstOrNull { it.key.equals("Sec-Fetch-Dest", true) }?.value?.lowercase().orEmpty()
+        val accept = headers?.entries?.firstOrNull { it.key.equals("Accept", true) }?.value?.lowercase().orEmpty()
+        return when {
+            dest == "script" || dest == "worker" || dest == "sharedworker" || JS_EXTS.any { path.endsWith(it) } ->
+                WebResourceResponse("application/javascript", "utf-8", 200, "OK", emptyMap(), ByteArrayInputStream(EMPTY_JS_BYTES))
+            dest == "style" || accept.startsWith("text/css") || CSS_EXTS.any { path.endsWith(it) } ->
+                WebResourceResponse("text/css", "utf-8", 200, "OK", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+            dest == "image" || accept.startsWith("image/") || IMG_EXTS.any { path.endsWith(it) } ->
+                WebResourceResponse("image/gif", null, 200, "OK", emptyMap(), ByteArrayInputStream(TRANSPARENT_GIF))
+            dest == "iframe" || dest == "frame" ->
+                WebResourceResponse("text/html", "utf-8", 200, "OK", emptyMap(), ByteArrayInputStream(EMPTY_HTML_BYTES))
+            else ->
+                WebResourceResponse("text/plain", "utf-8", 200, "OK", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+        }
     }
 
     fun isHostBlocked(host: String?): Boolean =
@@ -341,18 +612,11 @@ object AdBlockManager {
         if (!masterEnabled || host.isNullOrBlank()) return false
         val cleanHost = host.lowercase().trim().removePrefix("www.")
         if (cleanHost.isEmpty()) return false
+        if (isImmuneOrAuth(cleanHost)) return false
 
-        // Essential authentication, identity, and platform root domains must never be blocked.
-        if (isImmuneDomain(cleanHost) || cleanHost in ESSENTIAL_AUTH_HOSTS) {
-            return false
-        }
-
-        // Hierarchical suffix check: sub.ads.exoclick.com -> ads.exoclick.com -> exoclick.com
         var current: String? = cleanHost
         while (!current.isNullOrEmpty() && current.contains('.')) {
-            if (isImmuneDomain(current)) {
-                break
-            }
+            if (isImmuneDomain(current)) break
             if (domains.contains(current)) return true
             val dotIdx = current.indexOf('.')
             current = if (dotIdx != -1 && dotIdx + 1 < current.length) {
@@ -362,6 +626,18 @@ object AdBlockManager {
             }
         }
         return false
+    }
+
+    private fun isImmuneOrAuth(cleanHost: String): Boolean {
+        val h = cleanHost.lowercase().trim().removePrefix("www.")
+        return isImmuneDomain(h) || h in ESSENTIAL_AUTH_HOSTS
+    }
+
+    fun isImmuneOrAuthHost(rawUrlOrHost: String?): Boolean {
+        if (rawUrlOrHost.isNullOrBlank()) return false
+        val host = parseHttpHostPath(rawUrlOrHost)?.first
+            ?: rawUrlOrHost.lowercase().trim().removePrefix("www.")
+        return host.isNotEmpty() && isImmuneOrAuth(host)
     }
 
     fun isImmuneDomain(host: String?): Boolean {
@@ -378,8 +654,15 @@ object AdBlockManager {
         return IPV4_REGEX.matches(candidate) && candidate != "0.0.0.0" && candidate != "127.0.0.1"
     }
 
-    internal fun parseFilterRules(text: String): List<String> {
+    internal fun parseFilterRules(text: String): List<String> =
+        parseFilterList(text).domains
+
+    internal fun parseFilterList(text: String): ParsedFilterList {
         val domains = ArrayList<String>()
+        val pathRules = LinkedHashMap<String, MutableList<String>>()
+        val cosmetic = LinkedHashSet<String>()
+        var pathCount = 0
+
         for (rawLine in text.lineSequence()) {
             val line = rawLine.trim()
             if (line.isBlank() ||
@@ -388,7 +671,6 @@ object AdBlockManager {
                 line.startsWith("[") ||
                 line.startsWith("@@") ||
                 line.startsWith("$") ||
-                line.contains("##") ||
                 line.contains("#?#") ||
                 line.contains("#@#") ||
                 line.contains("#$#") ||
@@ -396,6 +678,20 @@ object AdBlockManager {
             ) {
                 continue
             }
+
+            // Generic cosmetic element-hiding rule: ##.ad-selector
+            if (line.startsWith("##")) {
+                if (cosmetic.size < MAX_COSMETIC_SELECTORS_PER_LIST) {
+                    val selector = line.removePrefix("##").trim()
+                    if (isSafeCosmeticSelector(selector)) {
+                        cosmetic.add(selector)
+                    }
+                }
+                continue
+            }
+
+            // Skip site-specific cosmetic rules in global CSS list to avoid false positives
+            if (line.contains("##")) continue
 
             // Hosts file format: 127.0.0.1 domain or 0.0.0.0 domain
             if (line.startsWith("127.0.0.1") || line.startsWith("0.0.0.0")) {
@@ -414,232 +710,506 @@ object AdBlockManager {
                 continue
             }
 
-            // Adblock Plus domain blocking format: ||domain.com^ or ||domain.com^$options
+            // Adblock Plus format: ||domain.com^ or ||domain.com/path$options
             if (line.startsWith("||")) {
                 val after = line.removePrefix("||")
                 val caret = after.indexOf('^')
-                if (caret != -1) {
-                    val rest = after.substring(caret + 1)
-                    if (rest.isEmpty() || rest.startsWith("$")) {
-                        if (rest.startsWith("$")) {
-                            val options = rest.substring(1).lowercase().split(",")
-                            val isExcluded = options.any { opt ->
-                                opt.startsWith("domain=") ||
-                                    opt.startsWith("from=") ||
-                                    opt.startsWith("removeparam") ||
-                                    opt.startsWith("csp") ||
-                                    opt.startsWith("redirect") ||
-                                    opt.startsWith("replace") ||
-                                    opt.startsWith("header") ||
-                                    opt == "badfilter" ||
-                                    opt == "generichide" ||
-                                    opt == "ghide"
-                            }
-                            if (isExcluded) continue
-                        }
+                val slash = after.indexOf('/')
+                val dollar = after.indexOf('$')
 
-                        val candidate = after.substring(0, caret).trim().lowercase().removePrefix("www.")
-                        if (isValidDomainCandidate(candidate) && !isImmuneDomain(candidate)) {
-                            domains.add(candidate)
+                val hostEnd = listOf(caret, slash, dollar).filter { it >= 0 }.minOrNull() ?: after.length
+                val candidate = after.substring(0, hostEnd).trim().lowercase().removePrefix("www.")
+                if (!isValidDomainCandidate(candidate) || isImmuneDomain(candidate)) continue
+
+                val afterHost = after.substring(hostEnd)
+                val optPart = if (dollar >= 0) after.substring(dollar + 1).lowercase() else ""
+                if (optPart.isNotEmpty() && isExcludedModifier(optPart)) continue
+
+                // Whole-domain rule: ||domain.com^ or ||domain.com^$third-party
+                val isWholeDomain = (caret == hostEnd && (afterHost == "^" || afterHost.startsWith("^$"))) ||
+                    (afterHost.isEmpty())
+                if (isWholeDomain) {
+                    domains.add(candidate)
+                    continue
+                }
+
+                // Domain + path rule: ||domain.com/ads/banner.js
+                if (slash == hostEnd && pathCount < MAX_PATH_RULES_PER_LIST) {
+                    val rawPath = after.substring(slash, if (dollar >= 0) dollar else after.length)
+                        .trim().lowercase().trimEnd('^')
+                    // Skip wildcard-heavy or overly short paths to prevent overblocking
+                    if (rawPath.length >= 5 && !rawPath.contains('*') && !rawPath.contains('?') && rawPath != "/") {
+                        val list = pathRules.getOrPut(candidate) { ArrayList() }
+                        if (list.size < 40 && rawPath !in list) {
+                            list.add(rawPath)
+                            pathCount++
                         }
                     }
                 }
                 continue
             }
 
-            // Plain domain entry (one per line, e.g. custom or seed lists)
+            // Plain domain entry
             val candidate = line.lowercase().removePrefix("www.")
             if (isValidDomainCandidate(candidate) && !isImmuneDomain(candidate)) {
                 domains.add(candidate)
             }
         }
-        return domains.distinct()
+        return ParsedFilterList(
+            domains = domains.distinct(),
+            domainPathRules = pathRules,
+            cosmeticSelectors = cosmetic.toList()
+        )
     }
 
-    fun getCosmeticAdBlockCss(): String {
-        if (!isMasterEnabled) return ""
-        return """
-            [id*="google_ads"], [class*="google-auto-placed"], [id*="taboola"], [id*="outbrain"],
-            [class*="ad-slot"], [class*="sponsored-post"], [src*="doubleclick.net"], [src*="googlesyndication.com"],
-            iframe[src*="doubleclick"], .outbrain_widget, .taboola-container, .adsbygoogle
-            { display: none !important; visibility: hidden !important; opacity: 0 !important; height: 0 !important; max-height: 0 !important; overflow: hidden !important; pointer-events: none !important; }
-        """.trimIndent()
+    private fun isExcludedModifier(optString: String): Boolean {
+        val options = optString.split(",")
+        return options.any { opt ->
+            opt.startsWith("domain=") ||
+                opt.startsWith("from=") ||
+                opt.startsWith("removeparam") ||
+                opt.startsWith("csp") ||
+                opt.startsWith("redirect") ||
+                opt.startsWith("replace") ||
+                opt.startsWith("header") ||
+                opt == "badfilter" ||
+                opt == "generichide" ||
+                opt == "ghide" ||
+                opt == "document" ||
+                opt == "doc"
+        }
     }
 
-    fun getStealthDefuserJs(): String {
-        if (!isMasterEnabled) return ""
+    private fun isSafeCosmeticSelector(selector: String): Boolean {
+        if (selector.length !in 4..120) return false
+        if (selector.contains(":has(") || selector.contains(":xpath(") || selector.contains("+js(")) return false
+        if (selector.contains('{') || selector.contains('}') || selector.contains('<') || selector.contains('>')) {
+            // Allow child combinator '>' only when safe, reject tags
+            if (selector.contains('{') || selector.contains('}') || selector.contains('<')) return false
+        }
+        return true
+    }
+
+    private fun buildCosmeticCss(selectors: List<String>): String {
+        val merged = selectors.ifEmpty { BASE_COSMETIC_SELECTORS }
+        return merged.chunked(80).joinToString("\n") { chunk ->
+            chunk.joinToString(",") +
+                "{display:none!important;visibility:hidden!important;opacity:0!important;height:0!important;max-height:0!important;min-height:0!important;overflow:hidden!important;pointer-events:none!important;}"
+        }
+    }
+
+    fun getCosmeticAdBlockCss(): String =
+        if (!isMasterEnabled) "" else cachedCosmeticCss
+
+    /**
+     * Injected at DOCUMENT_START (via `PageScriptGuard`) before inline site scripts execute.
+     * Includes:
+     * - Clean global ad/anti-adblock stubs (without breaking `window.pubads`)
+     * - Bait element spoofing (`offsetHeight`, `offsetWidth`, `clientHeight`, `getBoundingClientRect`)
+     * - Native-looking `window.open` + synthetic `<a target="_blank">` popup blocker
+     * - Invisible full-screen click-trap overlay killer
+     * - Cosmetic CSS + text/selector anti-adblock modal remover (EN + AR)
+     */
+    fun getDocumentStartJs(): String {
+        val existing = cachedDocumentStartJs
+        if (existing.isNotEmpty()) return existing
+        val built = buildDocumentStartJs(cachedCosmeticCss)
+        cachedDocumentStartJs = built
+        return built
+    }
+
+    fun getStealthDefuserJs(): String = getDocumentStartJs()
+
+    fun getPageInjectionJs(): String = if (!isMasterEnabled) "" else getDocumentStartJs()
+
+    private fun buildDocumentStartJs(cssText: String): String {
+        val cssJson = JSONObject.quote(cssText)
+        val blockedHostsJson = JSONArray(
+            listOf(
+                "popads.net", "popcash.net", "popcash.com", "propellerads.com", "monetag.com",
+                "adsterra.com", "highcpmgate.com", "highperformanceformat.com", "profitablegatecpm.com",
+                "effectivegatecpm.com", "topcreativeformat.com", "onclickalgo.com", "onclickmax.com",
+                "clickadu.com", "hilltopads.com", "hilltopads.net", "evadav.com", "galaksion.com",
+                "exoclick.com", "exdynsrv.com", "magsrv.com", "realsrv.com", "wtp101.com",
+                "trafficjunky.com", "trafficjunky.net", "juicyads.com", "tsyndicate.com",
+                "t-syndicate.com", "plugrush.com", "adxad.com", "adcash.com", "revenuehits.com",
+                "yllix.com", "bidvertiser.com", "ad-maven.com", "admaven.com", "pubadx.one",
+                "al5sm.com", "doubleclick.net", "googlesyndication.com", "googleadservices.com"
+            )
+        ).toString()
+
         return """
             (function() {
-                if (window.__fgStealthDefuserActive) return;
-                window.__fgStealthDefuserActive = true;
+                if (window.__fgAdBlockEngineV2) return;
+                window.__fgAdBlockEngineV2 = true;
 
-                /* 1. Stub common ad network globals expected by site scripts */
-                window.google_ad_client = true;
-                window.google_ad_status = 1;
-                window.canRunAds = true;
-                window.isAdBlockActive = false;
-                window.fuckAdBlock = false;
-                window.BlockAdBlock = false;
-                window.SniffAdBlock = false;
-                window.adBlockDetected = false;
+                var blockedHosts = $blockedHostsJson;
+                var popupPathRe = /\/(popunder|clickunder|afu\.php|apu\.php|aclick|adclick|smartlink|directlink)/i;
+                var popupQueryRe = /(zoneid|popunder|clickunder|adzone|bng_id)=/i;
 
-                if (!window.googletag) {
-                    var noop = function() {};
-                    window.googletag = {
-                        cmd: [],
-                        flag: {},
-                        display: noop,
-                        openConsole: noop,
-                        enableServices: noop,
-                        pubads: function() {
-                            return {
-                                addEventListener: noop,
-                                clear: noop,
-                                clearTargeting: noop,
-                                collapseEmptyDivs: noop,
-                                definePassback: function() { return { display: noop, set: noop }; },
-                                enableLazyLoad: noop,
-                                enableSingleRequest: noop,
-                                getSlots: function() { return []; },
-                                refresh: noop,
-                                set: noop,
-                                setTargeting: noop
-                            };
+                function isAdUrl(raw) {
+                    if (!raw || typeof raw !== 'string') return false;
+                    var lower = raw.trim().toLowerCase();
+                    if (!lower || lower === 'about:blank' || lower.indexOf('javascript:') === 0) return false;
+                    try {
+                        var u = new URL(lower, location.href);
+                        var h = u.hostname.replace(/^www\./, '');
+                        for (var i = 0; i < blockedHosts.length; i++) {
+                            var b = blockedHosts[i];
+                            if (h === b || h.endsWith('.' + b)) return true;
                         }
-                    };
+                        var curHost = location.hostname.replace(/^www\./, '');
+                        if (h !== curHost && (popupPathRe.test(u.pathname) || popupQueryRe.test(u.search))) {
+                            return true;
+                        }
+                    } catch(e) {}
+                    return false;
                 }
 
-                if (!window.ga) window.ga = function() {};
-                if (!window._gaq) window._gaq = [];
-
-                /* 2. Traps for window properties probed by FuckAdBlock / BlockAdBlock / Admiral */
+                /* 1. Safe ad-network stubs (no broken boolean pubads!) */
                 try {
-                    var trueProps = ['canRunAds', 'google_ad_client', 'google_ad_status', 'pubads'];
-                    var falseProps = ['isAdBlockActive', 'fuckAdBlock', 'BlockAdBlock', 'SniffAdBlock', 'adBlockDetected'];
+                    var noop = function() {};
+                    if (!window.adsbygoogle) {
+                        window.adsbygoogle = [];
+                        window.adsbygoogle.loaded = true;
+                        window.adsbygoogle.push = function() { return 0; };
+                    }
+                    if (!window.googletag) {
+                        window.googletag = {
+                            cmd: [],
+                            apiReady: true,
+                            pubadsReady: true,
+                            display: noop,
+                            openConsole: noop,
+                            enableServices: noop,
+                            defineSlot: function() {
+                                return { addService: function() { return this; }, setTargeting: function() { return this; } };
+                            },
+                            pubads: function() {
+                                return {
+                                    addEventListener: noop,
+                                    clear: noop,
+                                    clearTargeting: noop,
+                                    collapseEmptyDivs: noop,
+                                    definePassback: function() { return { display: noop, set: noop }; },
+                                    enableLazyLoad: noop,
+                                    enableSingleRequest: noop,
+                                    getSlots: function() { return []; },
+                                    refresh: noop,
+                                    set: noop,
+                                    setTargeting: noop
+                                };
+                            }
+                        };
+                    }
+                    if (!window.ga) window.ga = noop;
+                    if (!window._gaq) window._gaq = [];
+                    if (!window.PopAds) window.PopAds = {};
+                    if (!window.Popns) window.Popns = {};
+                    if (!window.ExoLoader) window.ExoLoader = { addZone: noop, serve: noop };
+                } catch(e) {}
 
+                /* 2. Anti-adblock global property traps */
+                try {
+                    var trueProps = ['canRunAds', 'adsLoaded', 'google_ad_status'];
+                    var falseProps = ['isAdBlockActive', 'fuckAdBlock', 'blockAdBlock', 'BlockAdBlock', 'SniffAdBlock', 'adBlockDetected', 'adsBlocked', '_adblock'];
                     trueProps.forEach(function(p) {
                         try {
                             Object.defineProperty(window, p, {
-                                get: function() { return true; },
+                                get: function() { return p === 'google_ad_status' ? 1 : true; },
                                 set: function() {},
-                                configurable: true,
-                                enumerable: true
+                                configurable: true
                             });
                         } catch(e) {}
                     });
-
                     falseProps.forEach(function(p) {
                         try {
                             Object.defineProperty(window, p, {
                                 get: function() { return false; },
                                 set: function() {},
-                                configurable: true,
-                                enumerable: true
+                                configurable: true
                             });
                         } catch(e) {}
                     });
-                } catch(e) {}
-
-                /* 3. OffsetHeight spoofing for bait elements */
-                try {
-                    var adPattern = /(?:^|[\s_-])(?:ads?|banner|sponsor|adsbygoogle)(?:[\s_-]|$)/i;
-                    var origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
-                    if (origOffsetHeight && origOffsetHeight.get) {
-                        var rawGet = origOffsetHeight.get;
-                        Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
-                            get: function() {
-                                var h = rawGet.call(this);
-                                if (h === 0) {
-                                    var c = this.className;
-                                    var i = this.id;
-                                    if ((typeof c === 'string' && adPattern.test(c)) || (typeof i === 'string' && adPattern.test(i))) {
-                                        return 250;
-                                    }
-                                }
-                                return h;
-                            },
-                            configurable: true,
-                            enumerable: true
+                    if (window.google_ad_client === undefined) {
+                        Object.defineProperty(window, 'google_ad_client', {
+                            get: function() { return 'ca-pub-0000000000000000'; },
+                            set: function() {},
+                            configurable: true
                         });
                     }
                 } catch(e) {}
 
-                /* 4. MutationObserver anti-adblock overlay defuser (debounced) */
+                /* 3. Comprehensive bait element spoofing (offset/client/rect) */
                 try {
-                    var selectors = [
-                        '.fc-ab-root', '.tp-backdrop', '.tp-modal', '#ab-overlay',
-                        '.adblock-overlay', '.adblock-modal', '[class*="anti-adblock"]',
-                        '[id*="anti-adblock"]', '[class*="adblock-warning"]',
-                        '#adblock-notice', '.adblock-notice'
+                    var baitRe = /(?:^|[\s_-])(?:adsbox|ad-box|ad_box|ad-banner|ad_banner|ad-unit|ad_unit|ad-placement|adsbygoogle|pub_300x250|pub_728x90|textad|text-ad|text_ad|sponsor(?:ed)?-?(?:ad|box)?|banner_ad)(?:[\s_-]|$)/i;
+                    function isBait(el) {
+                        if (!el || el.nodeType !== 1) return false;
+                        var c = typeof el.className === 'string' ? el.className : '';
+                        var i = typeof el.id === 'string' ? el.id : '';
+                        return (c && baitRe.test(c)) || (i && baitRe.test(i));
+                    }
+                    function spoofSize(prop, fallback) {
+                        var desc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, prop);
+                        if (!desc || !desc.get) return;
+                        var orig = desc.get;
+                        Object.defineProperty(HTMLElement.prototype, prop, {
+                            get: function() {
+                                var v = orig.call(this);
+                                if (v === 0 && isBait(this)) return fallback;
+                                return v;
+                            },
+                            configurable: true
+                        });
+                    }
+                    spoofSize('offsetHeight', 250);
+                    spoofSize('clientHeight', 250);
+                    spoofSize('offsetWidth', 300);
+                    spoofSize('clientWidth', 300);
+
+                    var origRect = Element.prototype.getBoundingClientRect;
+                    if (origRect) {
+                        Element.prototype.getBoundingClientRect = function() {
+                            var r = origRect.call(this);
+                            if (r && (r.height === 0 || r.width === 0) && isBait(this)) {
+                                return { top: r.top, left: r.left, right: r.left + 300, bottom: r.top + 250, width: 300, height: 250, x: r.left, y: r.top, toJSON: function() { return this; } };
+                            }
+                            return r;
+                        };
+                    }
+                } catch(e) {}
+
+                /* 4. Strict on-click popup blocker (stops throwaway domains on the 1st tap!) */
+                try {
+                    var immuneHosts = [
+                        'google.com', 'youtube.com', 'youtu.be', 'apple.com', 'icloud.com',
+                        'microsoft.com', 'microsoftonline.com', 'live.com', 'github.com',
+                        'paypal.com', 'stripe.com', 'cloudflare.com', 'hcaptcha.com', 'recaptcha.net'
                     ];
-                    var removeAntiAdblockOverlays = function() {
+                    function isSafeCrossOriginHost(raw) {
+                        if (!raw || typeof raw !== 'string') return false;
                         try {
-                            for (var s = 0; s < selectors.length; s++) {
-                                var elems = document.querySelectorAll(selectors[s]);
-                                for (var i = 0; i < elems.length; i++) {
-                                    var el = elems[i];
-                                    if (el) {
-                                        el.style.setProperty('display', 'none', 'important');
-                                        el.style.setProperty('visibility', 'hidden', 'important');
-                                    }
-                                }
-                            }
-                            if (document.body) {
-                                document.body.style.setProperty('overflow', 'auto', 'important');
-                            }
-                            if (document.documentElement) {
-                                document.documentElement.style.setProperty('overflow', 'auto', 'important');
+                            var u = new URL(raw, location.href);
+                            var h = u.hostname.toLowerCase().replace(/^www\./, '');
+                            var cur = location.hostname.toLowerCase().replace(/^www\./, '');
+                            if (h === cur) return true;
+                            for (var i = 0; i < immuneHosts.length; i++) {
+                                var im = immuneHosts[i];
+                                if (h === im || h.endsWith('.' + im)) return true;
                             }
                         } catch(e) {}
-                    };
-
-                    if (document.readyState === 'loading') {
-                        document.addEventListener('DOMContentLoaded', removeAntiAdblockOverlays, { once: true });
-                    } else {
-                        removeAntiAdblockOverlays();
+                        return false;
+                    }
+                    function isCrossOriginUrl(raw) {
+                        if (!raw || typeof raw !== 'string') return false;
+                        try {
+                            var u = new URL(raw, location.href);
+                            if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+                            var h = u.hostname.toLowerCase().replace(/^www\./, '');
+                            var cur = location.hostname.toLowerCase().replace(/^www\./, '');
+                            return h !== cur;
+                        } catch(e) {}
+                        return false;
                     }
 
-                    var overlayDebounceTimer = null;
-                    var observer = new MutationObserver(function() {
-                        if (overlayDebounceTimer) return;
-                        overlayDebounceTimer = setTimeout(function() {
-                            overlayDebounceTimer = null;
-                            removeAntiAdblockOverlays();
+                    var lastAnchorHref = '';
+                    var lastAnchorAt = 0;
+                    document.addEventListener('click', function(ev) {
+                        try {
+                            if (!ev.isTrusted || !ev.target || ev.target.nodeType !== 1) return;
+                            var anchor = ev.target.closest ? ev.target.closest('a[href]') : null;
+                            if (!anchor) return;
+                            var r = anchor.getBoundingClientRect();
+                            var cs = window.getComputedStyle(anchor);
+                            var hugeTrap = (r.width >= window.innerWidth * 0.6 && r.height >= window.innerHeight * 0.5);
+                            var hidden = (parseFloat(cs.opacity) <= 0.05) || cs.visibility === 'hidden' || cs.display === 'none';
+                            if (!hugeTrap && !hidden && r.width > 0 && r.height > 0) {
+                                lastAnchorHref = String(anchor.href || '');
+                                lastAnchorAt = Date.now();
+                            }
+                        } catch(e) {}
+                    }, true);
+
+                    function makeFakeWindow(url) {
+                        return {
+                            closed: false,
+                            close: function() { this.closed = true; },
+                            focus: function() {},
+                            blur: function() {},
+                            postMessage: function() {},
+                            opener: null,
+                            location: { href: String(url || '') }
+                        };
+                    }
+
+                    var origOpen = window.open;
+                    var wrappedOpen = function(url, target, features) {
+                        var urlStr = url ? String(url) : '';
+                        if (isAdUrl(urlStr)) {
+                            return makeFakeWindow(urlStr);
+                        }
+                        if ((!urlStr || urlStr === 'about:blank') && !(navigator.userActivation && navigator.userActivation.isActive)) {
+                            return makeFakeWindow(urlStr);
+                        }
+                        // Block unknown cross-origin popups opened by JS on click (the trick that bypasses Brave)
+                        if (urlStr && isCrossOriginUrl(urlStr) && !isSafeCrossOriginHost(urlStr)) {
+                            var matchesTrustedAnchor = (Date.now() - lastAnchorAt < 500) && lastAnchorHref === urlStr;
+                            if (!matchesTrustedAnchor) {
+                                return makeFakeWindow(urlStr);
+                            }
+                        }
+                        return origOpen.apply(window, arguments);
+                    };
+                    try {
+                        Object.defineProperty(wrappedOpen, 'toString', { value: function() { return 'function open() { [native code] }'; } });
+                    } catch(e) {}
+                    window.open = wrappedOpen;
+
+                    var origClick = HTMLAnchorElement.prototype.click;
+                    HTMLAnchorElement.prototype.click = function() {
+                        try {
+                            var href = this.getAttribute('href') || this.href || '';
+                            if (this.target === '_blank' && isAdUrl(href)) return;
+                            if (this.target === '_blank' && isCrossOriginUrl(href) && !isSafeCrossOriginHost(href)) {
+                                // Synthetic off-DOM or JS-triggered _blank click -> block popunder!
+                                if (!this.isConnected || !(navigator.userActivation && navigator.userActivation.isActive)) return;
+                                var matchesTrusted = (Date.now() - lastAnchorAt < 400) && lastAnchorHref === String(this.href || '');
+                                if (!matchesTrusted) return;
+                            }
+                        } catch(e) {}
+                        return origClick.apply(this, arguments);
+                    };
+                } catch(e) {}
+
+                /* 5. Invisible full-screen click-trap overlay killer */
+                try {
+                    document.addEventListener('click', function(e) {
+                        var el = e.target;
+                        if (!el || el.nodeType !== 1) return;
+                        try {
+                            var a = el.closest ? el.closest('a[href]') : null;
+                            if (a && isAdUrl(a.href)) {
+                                e.preventDefault();
+                                e.stopImmediatePropagation();
+                                return;
+                            }
+                            var cs = window.getComputedStyle(el);
+                            if (cs && (cs.position === 'fixed' || cs.position === 'absolute')) {
+                                var z = parseInt(cs.zIndex, 10) || 0;
+                                var op = parseFloat(cs.opacity);
+                                var r = el.getBoundingClientRect();
+                                var coversMost = r.width >= window.innerWidth * 0.6 && r.height >= window.innerHeight * 0.5;
+                                var isInvisible = (op <= 0.05) || (cs.backgroundColor === 'rgba(0, 0, 0, 0)' && !el.textContent.trim() && el.children.length === 0);
+                                if (z >= 100 && coversMost && isInvisible) {
+                                    e.preventDefault();
+                                    e.stopImmediatePropagation();
+                                    el.style.setProperty('display', 'none', 'important');
+                                    el.style.setProperty('pointer-events', 'none', 'important');
+                                }
+                            }
+                        } catch(err) {}
+                    }, true);
+                } catch(e) {}
+
+                /* 6. Cosmetic CSS + Anti-Adblock Modal Defuser (EN + AR) */
+                var cssText = $cssJson;
+                function injectCss() {
+                    try {
+                        if (document.getElementById('__fg_adblock_css')) return;
+                        var root = document.head || document.documentElement;
+                        if (!root) return;
+                        var st = document.createElement('style');
+                        st.id = '__fg_adblock_css';
+                        st.textContent = cssText;
+                        root.appendChild(st);
+                    } catch(e) {}
+                }
+
+                var overlaySelectors = [
+                    '.fc-ab-root', '.tp-backdrop', '.tp-modal', '#ab-overlay',
+                    '.adblock-overlay', '.adblock-modal', '.adblock-popup', '#adb_modal',
+                    '.adb-overlay', '.ad-block-dialog', '[class*="anti-adblock" i]',
+                    '[id*="anti-adblock" i]', '[class*="adblock-warning" i]',
+                    '[id*="adblock-warning" i]', '#adblock-notice', '.adblock-notice'
+                ];
+                var antiAdblockTextRe = /(disable your ad ?blocker|turn off (?:your )?ad ?blocker|ad ?blocker? detected|please disable adblock|إيقاف مانع الإعلانات|تعطيل مانع الإعلانات|تم اكتشاف مانع الإعلانات)/i;
+
+                function removeOverlays() {
+                    var hidAny = false;
+                    try {
+                        for (var s = 0; s < overlaySelectors.length; s++) {
+                            var nodes = document.querySelectorAll(overlaySelectors[s]);
+                            for (var i = 0; i < nodes.length; i++) {
+                                var el = nodes[i];
+                                if (el && el.style.display !== 'none') {
+                                    el.style.setProperty('display', 'none', 'important');
+                                    el.style.setProperty('visibility', 'hidden', 'important');
+                                    hidAny = true;
+                                }
+                            }
+                        }
+                        var fixed = document.querySelectorAll('div, section, aside');
+                        for (var j = 0; j < fixed.length && j < 400; j++) {
+                            var node = fixed[j];
+                            if (!node || node === document.body || node.style.display === 'none') continue;
+                            var cs = window.getComputedStyle(node);
+                            if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
+                            var z = parseInt(cs.zIndex, 10) || 0;
+                            if (z < 99) continue;
+                            var rect = node.getBoundingClientRect();
+                            if (rect.width < window.innerWidth * 0.45 || rect.height < window.innerHeight * 0.25) continue;
+                            var txt = (node.innerText || '').trim();
+                            if (txt.length > 0 && txt.length < 900 && antiAdblockTextRe.test(txt)) {
+                                node.style.setProperty('display', 'none', 'important');
+                                node.style.setProperty('visibility', 'hidden', 'important');
+                                hidAny = true;
+                            }
+                        }
+                        if (hidAny) {
+                            if (document.body) document.body.style.setProperty('overflow', 'auto', 'important');
+                            if (document.documentElement) document.documentElement.style.setProperty('overflow', 'auto', 'important');
+                        }
+                    } catch(e) {}
+                }
+
+                injectCss();
+                if (document.readyState === 'loading') {
+                    document.addEventListener('DOMContentLoaded', function() {
+                        injectCss();
+                        removeOverlays();
+                    }, { once: true });
+                } else {
+                    removeOverlays();
+                }
+
+                var debounce = null;
+                try {
+                    var obs = new MutationObserver(function() {
+                        injectCss();
+                        if (debounce) return;
+                        debounce = setTimeout(function() {
+                            debounce = null;
+                            removeOverlays();
                         }, 250);
                     });
                     if (document.documentElement) {
-                        observer.observe(document.documentElement, { childList: true, subtree: true });
+                        obs.observe(document.documentElement, { childList: true, subtree: true });
+                    } else {
+                        document.addEventListener('DOMContentLoaded', function() {
+                            if (document.documentElement) {
+                                obs.observe(document.documentElement, { childList: true, subtree: true });
+                            }
+                        }, { once: true });
                     }
                 } catch(e) {}
             })();
-        """.trimIndent()
-    }
-
-    /**
-     * Combined cosmetic CSS injection + stealth anti-adblock defuser for `onPageFinished`.
-     */
-    fun getPageInjectionJs(): String {
-        if (!isMasterEnabled) return ""
-        val cssJson = JSONObject.quote(getCosmeticAdBlockCss())
-        return """
-            (function() {
-                try {
-                    if (!document.getElementById('__fg_adblock_css')) {
-                        var st = document.createElement('style');
-                        st.id = '__fg_adblock_css';
-                        st.textContent = $cssJson;
-                        var root = document.head || document.documentElement;
-                        if (root) root.appendChild(st);
-                    }
-                } catch(e) {}
-            })();
-            ${getStealthDefuserJs()}
         """.trimIndent()
     }
 
     fun trimBlockedDomains() {
         blockedDomains.clear()
-        Log.i(TAG, "trimBlockedDomains: in-memory set cleared")
+        domainPathRules.clear()
+        Log.i(TAG, "trimBlockedDomains: in-memory sets cleared")
     }
 
     fun shutdown() {
@@ -662,11 +1232,15 @@ object AdBlockManager {
                 val array = JSONArray(savedJson)
                 for (i in 0 until array.length()) {
                     val obj = array.getJSONObject(i)
+                    val id = obj.getString("id")
+                    // Migrate old Omni label for filter 14 seamlessly
+                    val mappedId = if (id == "adguard_anti_adblock") "adguard_annoyances" else id
+                    val preset = PRESET_PROVIDERS.find { it.id == mappedId }
                     list.add(
                         AdBlockProvider(
-                            id = obj.getString("id"),
-                            name = obj.getString("name"),
-                            url = obj.getString("url"),
+                            id = mappedId,
+                            name = preset?.name ?: obj.getString("name"),
+                            url = preset?.url ?: obj.getString("url"),
                             isPreset = obj.optBoolean("isPreset", false),
                             isEnabled = obj.optBoolean("isEnabled", true),
                             ruleCount = obj.optInt("ruleCount", 0),
@@ -684,7 +1258,7 @@ object AdBlockManager {
                 list.addAll(PRESET_PROVIDERS)
             }
         }
-        _providers.value = list
+        _providers.value = list.distinctBy { it.id }
         saveProviders()
     }
 
@@ -711,9 +1285,9 @@ object AdBlockManager {
         }
     }
 
-    private fun syncProviderInternal(ctx: Context, p: AdBlockProvider) {
+    private fun syncProviderInternal(ctx: Context, p: AdBlockProvider): Boolean {
         var connection: HttpURLConnection? = null
-        try {
+        return try {
             Log.i(TAG, "Fetching filter list for ${p.name}: ${p.url}")
             connection = (URL(p.url).openConnection() as HttpURLConnection).apply {
                 connectTimeout = CONNECT_TIMEOUT_MS
@@ -724,59 +1298,106 @@ object AdBlockManager {
             val code = connection.responseCode
             if (code !in 200..299) {
                 Log.w(TAG, "HTTP $code while syncing ${p.name}")
-                return
+                return false
             }
             val text = connection.inputStream.bufferedReader().use { it.readText() }
-            val parsedDomains = parseFilterRules(text)
-            if (parsedDomains.isEmpty()) return
+            val parsed = parseFilterList(text)
+            if (parsed.domains.isEmpty() && parsed.domainPathRules.isEmpty() && parsed.cosmeticSelectors.isEmpty()) {
+                return false
+            }
 
-            val cacheFile = File(ctx.cacheDir, "adblock_${p.id}.txt")
-            cacheFile.writeText(parsedDomains.joinToString("\n"))
+            File(ctx.cacheDir, "adblock_${p.id}.txt").writeText(parsed.domains.joinToString("\n"))
 
+            val pathLines = buildList {
+                parsed.domainPathRules.forEach { (host, paths) ->
+                    paths.forEach { add("$host|$it") }
+                }
+            }
+            File(ctx.cacheDir, "adblock_paths_${p.id}.txt").writeText(pathLines.joinToString("\n"))
+
+            File(ctx.cacheDir, "adblock_css_${p.id}.txt").writeText(parsed.cosmeticSelectors.joinToString("\n"))
+
+            val totalRules = parsed.domains.size + pathLines.size + parsed.cosmeticSelectors.size
             _providers.value = _providers.value.map {
                 if (it.id == p.id) {
-                    it.copy(ruleCount = parsedDomains.size, lastUpdated = System.currentTimeMillis())
+                    it.copy(ruleCount = totalRules, lastUpdated = System.currentTimeMillis())
                 } else {
                     it
                 }
             }
             saveProviders()
-            Log.i(TAG, "Synced ${p.name}: ${parsedDomains.size} domains parsed")
+            Log.i(TAG, "Synced ${p.name}: ${parsed.domains.size} domains, ${pathLines.size} path rules, ${parsed.cosmeticSelectors.size} cosmetic")
+            true
         } catch (e: Exception) {
             Log.e(TAG, "Failed to sync provider ${p.name}", e)
+            false
         } finally {
             connection?.disconnect()
         }
     }
 
-    private fun reloadBlockedDomainsFromCache(ctx: Context) {
-        val newSet = mutableSetOf<String>()
+    private fun reloadRulesFromCache(ctx: Context, allowAutoSync: Boolean = true) {
+        val newDomains = mutableSetOf<String>()
+        val newPaths = HashMap<String, MutableList<String>>()
+        val newCosmetic = LinkedHashSet<String>(BASE_COSMETIC_SELECTORS)
+
         for (p in _providers.value) {
             if (!p.isEnabled) continue
-            val cacheFile = File(ctx.cacheDir, "adblock_${p.id}.txt")
-            if (cacheFile.exists()) {
-                try {
-                    cacheFile.forEachLine { line ->
+            val domainFile = File(ctx.cacheDir, "adblock_${p.id}.txt")
+            if (domainFile.exists()) {
+                runCatching {
+                    domainFile.forEachLine { line ->
                         val trimmed = line.trim().lowercase()
-                        if (trimmed.isNotEmpty() && !isImmuneDomain(trimmed)) {
-                            newSet.add(trimmed)
+                        if (trimmed.isNotEmpty() && !isImmuneDomain(trimmed)) newDomains.add(trimmed)
+                    }
+                }
+            }
+            val pathFile = File(ctx.cacheDir, "adblock_paths_${p.id}.txt")
+            if (pathFile.exists()) {
+                runCatching {
+                    pathFile.forEachLine { line ->
+                        val sep = line.indexOf('|')
+                        if (sep <= 0 || sep >= line.length - 1) return@forEachLine
+                        val host = line.substring(0, sep).trim().lowercase()
+                        val path = line.substring(sep + 1).trim().lowercase()
+                        if (host.isNotEmpty() && path.isNotEmpty() && !isImmuneDomain(host)) {
+                            val list = newPaths.getOrPut(host) { ArrayList() }
+                            if (path !in list) list.add(path)
                         }
                     }
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error reading cached rules for ${p.name}", e)
+                }
+            }
+            val cssFile = File(ctx.cacheDir, "adblock_css_${p.id}.txt")
+            if (cssFile.exists() && newCosmetic.size < MAX_TOTAL_COSMETIC_SELECTORS) {
+                runCatching {
+                    cssFile.forEachLine { line ->
+                        if (newCosmetic.size >= MAX_TOTAL_COSMETIC_SELECTORS) return@forEachLine
+                        val sel = line.trim()
+                        if (isSafeCosmeticSelector(sel)) newCosmetic.add(sel)
+                    }
                 }
             }
         }
 
-        if (newSet.isEmpty()) {
-            loadSeedDomainsFromAssets(ctx, newSet)
-        }
+        // Always keep offline seed domains active alongside synced lists
+        loadSeedDomainsFromAssets(ctx, newDomains)
 
         blockedDomains.clear()
-        blockedDomains.addAll(newSet)
-        Log.i(TAG, "Loaded ${blockedDomains.size} active blocked domains into memory")
+        blockedDomains.addAll(newDomains)
 
-        checkAndTriggerBackgroundSync(ctx)
+        domainPathRules.clear()
+        newPaths.forEach { (host, list) -> domainPathRules[host] = list }
+
+        val mergedCss = newCosmetic.toList()
+        cachedCosmeticSelectors = mergedCss
+        cachedCosmeticCss = buildCosmeticCss(mergedCss)
+        cachedDocumentStartJs = buildDocumentStartJs(cachedCosmeticCss)
+
+        Log.i(TAG, "Active rules: ${blockedDomains.size} domains, ${domainPathRules.size} path hosts, ${mergedCss.size} cosmetic selectors")
+
+        if (allowAutoSync && isMasterEnabled) {
+            syncAllProviders(onlyStale = true)
+        }
     }
 
     private fun loadSeedDomainsFromAssets(ctx: Context, outSet: MutableSet<String>) {
@@ -793,19 +1414,8 @@ object AdBlockManager {
                     }
                 }
             }
-            Log.i(TAG, "Loaded ${outSet.size} seed domains from assets/adblock_seed.txt")
         } catch (e: Exception) {
             Log.e(TAG, "Failed to load seed domains from assets", e)
-        }
-    }
-
-    private fun checkAndTriggerBackgroundSync(ctx: Context) {
-        val hasAnyCache = _providers.value.any { p ->
-            p.isEnabled && File(ctx.cacheDir, "adblock_${p.id}.txt").exists()
-        }
-        if (!hasAnyCache && isMasterEnabled) {
-            Log.i(TAG, "No cached adblock lists found — auto-syncing filter providers")
-            syncAllProviders()
         }
     }
 }

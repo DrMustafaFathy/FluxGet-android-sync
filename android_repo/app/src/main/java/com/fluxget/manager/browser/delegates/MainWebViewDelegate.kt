@@ -3,6 +3,7 @@ import com.fluxget.manager.settings.datasaver.DataSaverBridge
 import com.fluxget.manager.settings.datasaver.DataSaverMode
 import com.fluxget.manager.settings.datasaver.DataSaverSiteException
 import com.fluxget.manager.browser.find.openFind
+import com.fluxget.manager.browser.adblock.AdBlockManager
 import com.fluxget.manager.browser.webview.*
 import com.fluxget.manager.browser.MainActivity
 
@@ -114,7 +115,10 @@ internal fun MainActivity.createWebView(isIncognito: Boolean, profileId: String 
     webView.addJavascriptInterface(webView.translator.bridge, "FluxGetTranslateBridge")
     installBackgroundPlaybackBridge(webView)
     webView.destroyListener = {
-        tabManager.tabs.firstOrNull { it.webView === webView }?.let { videoTakeoverScriptHandlers.remove(it.id) }
+        tabManager.tabs.firstOrNull { it.webView === webView }?.let {
+            videoTakeoverScriptHandlers.remove(it.id)
+            adBlockScriptHandlers.remove(it.id)
+        }
         onBackgroundPlaybackWebViewDestroyed(webView)
     }
     webView.keepVisibleInBackground = { keepsMediaAlive(webView) }
@@ -186,6 +190,7 @@ internal fun MainActivity.installServiceWorkerMediaCapture() {
     ) return
     ServiceWorkerControllerCompat.getInstance().setServiceWorkerClient(object : ServiceWorkerClientCompat() {
         override fun shouldInterceptRequest(request: WebResourceRequest): WebResourceResponse? {
+            AdBlockManager.interceptRequest(applicationContext, request)?.let { return it }
             val tabId = runCatching { tabManager.activeTab?.id }.getOrNull()
             val pageUrl = tabId?.let { MediaCaptureStore.pageUrlFor(it) }
             if (prefs[MediaCapturePrefs.ENABLED] && tabId != null) {
@@ -255,6 +260,24 @@ internal fun MainActivity.removeDataSaverMediaScript(tab: BrowserTab) {
     dataSaverMediaScriptHandlers.remove(tab.id)?.remove()
     dataSaverVideoScriptHandlers.remove(tab.id)?.remove()
     dataSaverScriptBlockHandlers.remove(tab.id)?.remove()
+}
+
+internal fun MainActivity.addAdBlockScript(tab: BrowserTab) {
+    removeAdBlockScript(tab)
+    if (!WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) return
+    if (!AdBlockManager.isMasterEnabled(applicationContext)) return
+    val script = AdBlockManager.getDocumentStartJs()
+    if (script.isNotEmpty()) {
+        adBlockScriptHandlers[tab.id] = PageScriptGuard.add(tab.webView, script, setOf("*"))
+    }
+}
+
+internal fun MainActivity.removeAdBlockScript(tab: BrowserTab) {
+    adBlockScriptHandlers.remove(tab.id)?.remove()
+}
+
+internal fun MainActivity.applyAdBlockSettings() {
+    tabManager.tabs.forEach { tab -> addAdBlockScript(tab) }
 }
 
 internal fun MainActivity.isDoNotTrackActive(): Boolean =

@@ -17,6 +17,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.fluxget.manager.browser.adblock.AdBlockManager
 import com.fluxget.manager.browser.dialogs.JsDialogRequest
 import com.fluxget.manager.browser.dialogs.JsDialogType
 import com.fluxget.manager.profiles.WebProfiles
@@ -142,6 +143,10 @@ class FluxGetWebChromeClient(
         fun dispatchUrl(url: String) {
             if (released || dispatched || url.isBlank() || url == "about:blank") return
             dispatched = true
+            if (AdBlockManager.shouldBlockPopup(view.context.applicationContext, view.url, url)) {
+                scheduleRelease()
+                return
+            }
             onNewWindowRequest(url, isUserGesture)
             scheduleRelease()
         }
