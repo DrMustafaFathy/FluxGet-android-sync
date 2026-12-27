@@ -15,6 +15,7 @@ analytics.google.com
 stats.g.doubleclick.net
 admob.com
 fundingchoicesmessages.google.com
+antiadblockcore.com
 
 # Major Ad Exchanges & Networks
 adnxs.com

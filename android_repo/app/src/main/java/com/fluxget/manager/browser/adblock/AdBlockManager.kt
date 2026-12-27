@@ -106,7 +106,7 @@ object AdBlockManager {
         "challenges.cloudflare.com"
     )
 
-    // High-confidence ad/popunder sub-resource paths (applied safely on non-immune hosts)
+    // High-confidence ad/popunder/anti-adblock sub-resource paths (applied safely on non-immune hosts)
     private val FIRST_PARTY_AD_PATH_HINTS = listOf(
         "/pagead/",
         "/popunder",
@@ -125,7 +125,8 @@ object AdBlockManager {
         "/afu.php",
         "/apu.php",
         "/interstitial.js",
-        "/directlink"
+        "/directlink",
+        "/_ac/s/"
     )
 
     // High-confidence popup/redirect URL hints when triggered cross-origin
@@ -152,19 +153,14 @@ object AdBlockManager {
         "subid1="
     )
 
+    // IMPORTANT (stealth): Do NOT include generic bait class names like .adsbox, .ad-box,
+    // .ad-banner, .ad-slot, .adsbygoogle here — anti-adblock scripts append those invisible
+    // divs and read getComputedStyle(el).display === 'none' to detect ad blockers!
     private val BASE_COSMETIC_SELECTORS = listOf(
-        "[id*=\"google_ads\"]",
-        "[class*=\"google-auto-placed\"]",
         "[id^=\"div-gpt-ad\"]",
         "[id*=\"taboola\"]",
         "[id*=\"outbrain\"]",
-        "[class*=\"ad-slot\"]",
-        "[class*=\"ad-banner\"]",
-        "[class*=\"ad-container\"]",
-        "[class*=\"ad-wrapper\"]",
-        "[class*=\"ads-wrapper\"]",
-        "[class*=\"adbox\"]",
-        "[class*=\"adsbox\"]",
+        "[class*=\"google-auto-placed\"]",
         "[class*=\"sponsored-post\"]",
         "[class*=\"sticky-ad\"]",
         "[class*=\"floating-ad\"]",
@@ -181,9 +177,15 @@ object AdBlockManager {
         "iframe[src*=\"adsterra\"]",
         ".outbrain_widget",
         ".taboola-container",
-        ".adsbygoogle",
         ".mgbox",
         ".mgline"
+    )
+
+    // Generic bait selectors that reveal ad-blocker presence when hidden globally
+    private val BAIT_SELECTOR_TOKENS = listOf(
+        "adsbox", "adbox", "ad-box", "ad_box", "adsbygoogle", "ad-banner", "ad_banner",
+        "ad-slot", "ad_slot", "ad-unit", "ad_unit", "ad-container", "ad_container",
+        "ad-wrapper", "ad_wrapper", "pub_300x250", "pub_728x90", "textad", "text-ad", "text_ad"
     )
 
     private val JS_EXTS = listOf(".js", ".mjs", ".cjs")
@@ -195,6 +197,20 @@ object AdBlockManager {
             id = "hagezi_pro_mini",
             name = "HaGeZi Multi PRO Mini (Ads, Trackers & Popups)",
             url = "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/adblock/pro.mini.txt",
+            isPreset = true,
+            isEnabled = true
+        ),
+        AdBlockProvider(
+            id = "ublock_quick_fixes",
+            name = "uBlock Origin Quick Fixes",
+            url = "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt",
+            isPreset = true,
+            isEnabled = true
+        ),
+        AdBlockProvider(
+            id = "ublock_filters",
+            name = "uBlock Origin Filters",
+            url = "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
             isPreset = true,
             isEnabled = true
         ),
@@ -783,10 +799,10 @@ object AdBlockManager {
     private fun isSafeCosmeticSelector(selector: String): Boolean {
         if (selector.length !in 4..120) return false
         if (selector.contains(":has(") || selector.contains(":xpath(") || selector.contains("+js(")) return false
-        if (selector.contains('{') || selector.contains('}') || selector.contains('<') || selector.contains('>')) {
-            // Allow child combinator '>' only when safe, reject tags
-            if (selector.contains('{') || selector.contains('}') || selector.contains('<')) return false
-        }
+        if (selector.contains('{') || selector.contains('}') || selector.contains('<')) return false
+        val lower = selector.lowercase()
+        // Never globally hide common anti-adblock bait class/id names
+        if (BAIT_SELECTOR_TOKENS.any { lower.contains(it) }) return false
         return true
     }
 
@@ -840,8 +856,8 @@ object AdBlockManager {
 
         return """
             (function() {
-                if (window.__fgAdBlockEngineV2) return;
-                window.__fgAdBlockEngineV2 = true;
+                if (window.__fgAdBlockEngineV3) return;
+                window.__fgAdBlockEngineV3 = true;
 
                 var blockedHosts = $blockedHostsJson;
                 var popupPathRe = /\/(popunder|clickunder|afu\.php|apu\.php|aclick|adclick|smartlink|directlink)/i;
@@ -866,120 +882,16 @@ object AdBlockManager {
                     return false;
                 }
 
-                /* 1. Safe ad-network stubs (no broken boolean pubads!) */
-                try {
-                    var noop = function() {};
-                    if (!window.adsbygoogle) {
-                        window.adsbygoogle = [];
-                        window.adsbygoogle.loaded = true;
-                        window.adsbygoogle.push = function() { return 0; };
-                    }
-                    if (!window.googletag) {
-                        window.googletag = {
-                            cmd: [],
-                            apiReady: true,
-                            pubadsReady: true,
-                            display: noop,
-                            openConsole: noop,
-                            enableServices: noop,
-                            defineSlot: function() {
-                                return { addService: function() { return this; }, setTargeting: function() { return this; } };
-                            },
-                            pubads: function() {
-                                return {
-                                    addEventListener: noop,
-                                    clear: noop,
-                                    clearTargeting: noop,
-                                    collapseEmptyDivs: noop,
-                                    definePassback: function() { return { display: noop, set: noop }; },
-                                    enableLazyLoad: noop,
-                                    enableSingleRequest: noop,
-                                    getSlots: function() { return []; },
-                                    refresh: noop,
-                                    set: noop,
-                                    setTargeting: noop
-                                };
-                            }
-                        };
-                    }
-                    if (!window.ga) window.ga = noop;
-                    if (!window._gaq) window._gaq = [];
-                    if (!window.PopAds) window.PopAds = {};
-                    if (!window.Popns) window.Popns = {};
-                    if (!window.ExoLoader) window.ExoLoader = { addZone: noop, serve: noop };
-                } catch(e) {}
+                /*
+                 * STEALTH NOTE (V3):
+                 * We deliberately DO NOT inject Object.defineProperty traps on window.canRunAds,
+                 * window.fuckAdBlock, HTMLElement.prototype.offsetHeight, or getBoundingClientRect.
+                 * Modern anti-adblock scripts (AntiAdblock Core, Admiral, etc.) inspect property
+                 * descriptors & toString() specifically to catch fake blockers — leaving native DOM
+                 * and window globals untouched is why Brave avoids detection on pahe.plus / mega4upload.
+                 */
 
-                /* 2. Anti-adblock global property traps */
-                try {
-                    var trueProps = ['canRunAds', 'adsLoaded', 'google_ad_status'];
-                    var falseProps = ['isAdBlockActive', 'fuckAdBlock', 'blockAdBlock', 'BlockAdBlock', 'SniffAdBlock', 'adBlockDetected', 'adsBlocked', '_adblock'];
-                    trueProps.forEach(function(p) {
-                        try {
-                            Object.defineProperty(window, p, {
-                                get: function() { return p === 'google_ad_status' ? 1 : true; },
-                                set: function() {},
-                                configurable: true
-                            });
-                        } catch(e) {}
-                    });
-                    falseProps.forEach(function(p) {
-                        try {
-                            Object.defineProperty(window, p, {
-                                get: function() { return false; },
-                                set: function() {},
-                                configurable: true
-                            });
-                        } catch(e) {}
-                    });
-                    if (window.google_ad_client === undefined) {
-                        Object.defineProperty(window, 'google_ad_client', {
-                            get: function() { return 'ca-pub-0000000000000000'; },
-                            set: function() {},
-                            configurable: true
-                        });
-                    }
-                } catch(e) {}
-
-                /* 3. Comprehensive bait element spoofing (offset/client/rect) */
-                try {
-                    var baitRe = /(?:^|[\s_-])(?:adsbox|ad-box|ad_box|ad-banner|ad_banner|ad-unit|ad_unit|ad-placement|adsbygoogle|pub_300x250|pub_728x90|textad|text-ad|text_ad|sponsor(?:ed)?-?(?:ad|box)?|banner_ad)(?:[\s_-]|$)/i;
-                    function isBait(el) {
-                        if (!el || el.nodeType !== 1) return false;
-                        var c = typeof el.className === 'string' ? el.className : '';
-                        var i = typeof el.id === 'string' ? el.id : '';
-                        return (c && baitRe.test(c)) || (i && baitRe.test(i));
-                    }
-                    function spoofSize(prop, fallback) {
-                        var desc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, prop);
-                        if (!desc || !desc.get) return;
-                        var orig = desc.get;
-                        Object.defineProperty(HTMLElement.prototype, prop, {
-                            get: function() {
-                                var v = orig.call(this);
-                                if (v === 0 && isBait(this)) return fallback;
-                                return v;
-                            },
-                            configurable: true
-                        });
-                    }
-                    spoofSize('offsetHeight', 250);
-                    spoofSize('clientHeight', 250);
-                    spoofSize('offsetWidth', 300);
-                    spoofSize('clientWidth', 300);
-
-                    var origRect = Element.prototype.getBoundingClientRect;
-                    if (origRect) {
-                        Element.prototype.getBoundingClientRect = function() {
-                            var r = origRect.call(this);
-                            if (r && (r.height === 0 || r.width === 0) && isBait(this)) {
-                                return { top: r.top, left: r.left, right: r.left + 300, bottom: r.top + 250, width: 300, height: 250, x: r.left, y: r.top, toJSON: function() { return this; } };
-                            }
-                            return r;
-                        };
-                    }
-                } catch(e) {}
-
-                /* 4. Strict on-click popup blocker (stops throwaway domains on the 1st tap!) */
+                /* 1. Strict on-click popup blocker (stops throwaway domains, synthetic <a> & <form target=_blank>) */
                 try {
                     var immuneHosts = [
                         'google.com', 'youtube.com', 'youtu.be', 'apple.com', 'icloud.com',
@@ -1014,7 +926,7 @@ object AdBlockManager {
 
                     var lastAnchorHref = '';
                     var lastAnchorAt = 0;
-                    document.addEventListener('click', function(ev) {
+                    function recordRealAnchor(ev) {
                         try {
                             if (!ev.isTrusted || !ev.target || ev.target.nodeType !== 1) return;
                             var anchor = ev.target.closest ? ev.target.closest('a[href]') : null;
@@ -1028,7 +940,9 @@ object AdBlockManager {
                                 lastAnchorAt = Date.now();
                             }
                         } catch(e) {}
-                    }, true);
+                    }
+                    document.addEventListener('pointerdown', recordRealAnchor, true);
+                    document.addEventListener('click', recordRealAnchor, true);
 
                     function makeFakeWindow(url) {
                         return {
@@ -1051,7 +965,6 @@ object AdBlockManager {
                         if ((!urlStr || urlStr === 'about:blank') && !(navigator.userActivation && navigator.userActivation.isActive)) {
                             return makeFakeWindow(urlStr);
                         }
-                        // Block unknown cross-origin popups opened by JS on click (the trick that bypasses Brave)
                         if (urlStr && isCrossOriginUrl(urlStr) && !isSafeCrossOriginHost(urlStr)) {
                             var matchesTrustedAnchor = (Date.now() - lastAnchorAt < 500) && lastAnchorHref === urlStr;
                             if (!matchesTrustedAnchor) {
@@ -1066,12 +979,11 @@ object AdBlockManager {
                     window.open = wrappedOpen;
 
                     var origClick = HTMLAnchorElement.prototype.click;
-                    HTMLAnchorElement.prototype.click = function() {
+                    var wrappedClick = function() {
                         try {
                             var href = this.getAttribute('href') || this.href || '';
                             if (this.target === '_blank' && isAdUrl(href)) return;
                             if (this.target === '_blank' && isCrossOriginUrl(href) && !isSafeCrossOriginHost(href)) {
-                                // Synthetic off-DOM or JS-triggered _blank click -> block popunder!
                                 if (!this.isConnected || !(navigator.userActivation && navigator.userActivation.isActive)) return;
                                 var matchesTrusted = (Date.now() - lastAnchorAt < 400) && lastAnchorHref === String(this.href || '');
                                 if (!matchesTrusted) return;
@@ -1079,9 +991,35 @@ object AdBlockManager {
                         } catch(e) {}
                         return origClick.apply(this, arguments);
                     };
+                    try {
+                        Object.defineProperty(wrappedClick, 'toString', { value: function() { return 'function click() { [native code] }'; } });
+                    } catch(e) {}
+                    HTMLAnchorElement.prototype.click = wrappedClick;
+
+                    // Guard <form target="_blank" action="https://ad-domain"> popups
+                    var origSubmit = HTMLFormElement.prototype.submit;
+                    if (origSubmit) {
+                        HTMLFormElement.prototype.submit = function() {
+                            try {
+                                if (this.target === '_blank' && isCrossOriginUrl(this.action) && !isSafeCrossOriginHost(this.action)) {
+                                    return;
+                                }
+                            } catch(e) {}
+                            return origSubmit.apply(this, arguments);
+                        };
+                    }
+                    document.addEventListener('submit', function(ev) {
+                        try {
+                            var form = ev.target;
+                            if (form && form.target === '_blank' && isAdUrl(form.action)) {
+                                ev.preventDefault();
+                                ev.stopImmediatePropagation();
+                            }
+                        } catch(e) {}
+                    }, true);
                 } catch(e) {}
 
-                /* 5. Invisible full-screen click-trap overlay killer */
+                /* 2. Invisible full-screen click-trap overlay killer (never hides real buttons or captchas) */
                 try {
                     document.addEventListener('click', function(e) {
                         var el = e.target;
@@ -1111,7 +1049,7 @@ object AdBlockManager {
                     }, true);
                 } catch(e) {}
 
-                /* 6. Cosmetic CSS + Anti-Adblock Modal Defuser (EN + AR) */
+                /* 3. Stealth Cosmetic CSS (no bait selectors!) + Anti-Adblock Modal Remover */
                 var cssText = $cssJson;
                 function injectCss() {
                     try {

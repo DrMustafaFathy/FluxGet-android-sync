@@ -127,6 +127,8 @@ class AdBlockManagerTest {
             "@@||amazon.com^\$generichide",
             "google.com##.ad-container",
             "##.sponsored-banner-ad",
+            "##.adsbox",
+            "##.adsbygoogle",
             "##div[id^=\"bad_js\"]:has(> span)",
             "0.0.0.0 doubleclick.net",
             "127.0.0.1 tracker.example.com # ad tracker",
@@ -152,6 +154,8 @@ class AdBlockManagerTest {
 
         assertTrue(parsed.domainPathRules["cdn.example.net"]?.contains("/ads/banner.js") == true)
         assertTrue(parsed.cosmeticSelectors.contains(".sponsored-banner-ad"))
+        assertFalse(parsed.cosmeticSelectors.contains(".adsbox"))
+        assertFalse(parsed.cosmeticSelectors.contains(".adsbygoogle"))
         assertFalse(parsed.cosmeticSelectors.any { it.contains(":has(") })
     }
 }
