@@ -867,8 +867,8 @@ object AdBlockManager {
 
         return """
             (function() {
-                if (window.__fgAdBlockEngineV5) return;
-                window.__fgAdBlockEngineV5 = true;
+                if (window.__fgAdBlockEngineV6) return;
+                window.__fgAdBlockEngineV6 = true;
 
                 /* Stealth native-function masking via private WeakMap (no own .toString property!) */
                 var origFnToString = Function.prototype.toString;
@@ -995,7 +995,29 @@ object AdBlockManager {
                     document.addEventListener('pointerdown', recordRealAnchor, true);
                     document.addEventListener('click', recordRealAnchor, true);
 
-                    function makeFakeWindow(url) {
+                    function makeFakeWindow(url, target, features) {
+                        var fakeHref = String(url || '');
+                        var handleBlankNav = function(nextUrl) {
+                            var s = nextUrl ? String(nextUrl) : '';
+                            if (s && isSafeCrossOriginHost(s)) {
+                                try { origOpen.call(window, s, target, features); } catch(e) {}
+                                return;
+                            }
+                            fakeHref = s;
+                        };
+                        var locObj = {
+                            assign: handleBlankNav,
+                            replace: handleBlankNav
+                        };
+                        try {
+                            Object.defineProperty(locObj, 'href', {
+                                get: function() { return fakeHref; },
+                                set: handleBlankNav,
+                                configurable: true
+                            });
+                        } catch(e) {
+                            locObj.href = fakeHref;
+                        }
                         return {
                             closed: false,
                             close: function() { this.closed = true; },
@@ -1003,7 +1025,7 @@ object AdBlockManager {
                             blur: function() {},
                             postMessage: function() {},
                             opener: null,
-                            location: { href: String(url || '') }
+                            location: locObj
                         };
                     }
 
@@ -1011,15 +1033,17 @@ object AdBlockManager {
                     var wrappedOpen = function(url, target, features) {
                         var urlStr = url ? String(url) : '';
                         if (isAdUrl(urlStr)) {
-                            return makeFakeWindow(urlStr);
+                            return makeFakeWindow(urlStr, target, features);
                         }
-                        if ((!urlStr || urlStr === 'about:blank') && !(navigator.userActivation && navigator.userActivation.isActive)) {
-                            return makeFakeWindow(urlStr);
+                        // Popunders commonly open '' or 'about:blank' under user activation, then assign w.location.href.
+                        // Returning our smart fake window allows OAuth/safe hosts while blocking rotating ad redirects.
+                        if (!urlStr || urlStr === 'about:blank') {
+                            return makeFakeWindow(urlStr, target, features);
                         }
                         if (urlStr && isCrossOriginUrl(urlStr) && !isSafeCrossOriginHost(urlStr)) {
                             var matchesTrustedAnchor = (Date.now() - lastAnchorAt < 500) && lastAnchorHref === urlStr;
                             if (!matchesTrustedAnchor) {
-                                return makeFakeWindow(urlStr);
+                                return makeFakeWindow(urlStr, target, features);
                             }
                         }
                         return origOpen.apply(window, arguments);
@@ -1060,9 +1084,19 @@ object AdBlockManager {
                     document.addEventListener('submit', function(ev) {
                         try {
                             var form = ev.target;
-                            if (form && form.target === '_blank' && isAdUrl(form.action)) {
+                            if (!form || form.target !== '_blank') return;
+                            var action = String(form.action || '');
+                            if (isAdUrl(action)) {
                                 ev.preventDefault();
                                 ev.stopImmediatePropagation();
+                                return;
+                            }
+                            if (isCrossOriginUrl(action) && !isSafeCrossOriginHost(action)) {
+                                var visibleInputs = form.querySelectorAll('input:not([type="hidden"]):not([type="submit"]):not([type="button"]), textarea, select');
+                                if (!visibleInputs || visibleInputs.length === 0) {
+                                    ev.preventDefault();
+                                    ev.stopImmediatePropagation();
+                                }
                             }
                         } catch(e) {}
                     }, true);
@@ -1122,9 +1156,9 @@ object AdBlockManager {
                             sDebounce = setTimeout(function() {
                                 sDebounce = null;
                                 if (typeof removeOverlays === 'function') removeOverlays();
-                            }, 80);
+                            }, 0);
                         });
-                        sObs.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden', 'open'] });
+                        sObs.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden', 'open', 'aria-modal'] });
                         return sObs;
                     } catch(e) {
                         return null;
@@ -1149,8 +1183,8 @@ object AdBlockManager {
                                 var sObs = observeShadowRoot(root);
                                 capturedShadows.push({ host: this, root: root, obs: sObs });
                                 if (typeof removeOverlays === 'function') {
-                                    setTimeout(removeOverlays, 40);
-                                    setTimeout(removeOverlays, 250);
+                                    setTimeout(removeOverlays, 0);
+                                    setTimeout(removeOverlays, 120);
                                 }
                             } catch(e) {}
                             return root;
@@ -1235,6 +1269,29 @@ object AdBlockManager {
                     }
                 }
 
+                var clickedDismissButtons = (typeof WeakSet === 'function') ? new WeakSet() : null;
+                function clickBenignCloseButton(container) {
+                    if (!container || !container.querySelectorAll || containsCaptcha(container)) return false;
+                    try {
+                        var btns = container.querySelectorAll('button, [role="button"]');
+                        for (var i = 0; i < btns.length && i < 20; i++) {
+                            var btn = btns[i];
+                            if (!btn || (clickedDismissButtons && clickedDismissButtons.has(btn))) continue;
+                            if (btn.tagName === 'A') continue;
+                            var aria = String(btn.getAttribute('aria-label') || btn.getAttribute('title') || '').trim().toLowerCase();
+                            var label = String(btn.textContent || '').replace(/\s+/g, '').trim().toLowerCase();
+                            var isCloseGlyph = (label === '×' || label === '✕' || label === '✖' || label === 'x' || label === 'close' || label === 'إغلاق');
+                            var isCloseAria = (aria === 'close' || aria.indexOf('close ') === 0 || aria.indexOf('dismiss') === 0 || aria === 'إغلاق');
+                            if (isCloseGlyph || isCloseAria) {
+                                if (clickedDismissButtons) clickedDismissButtons.add(btn);
+                                btn.click();
+                                return true;
+                            }
+                        }
+                    } catch(e) {}
+                    return false;
+                }
+
                 function scanRootForOverlays(root, hostEl) {
                     var hidAny = false;
                     if (!root || !root.querySelectorAll) return false;
@@ -1242,6 +1299,7 @@ object AdBlockManager {
                         for (var s = 0; s < overlaySelectors.length; s++) {
                             var nodes = root.querySelectorAll(overlaySelectors[s]);
                             for (var i = 0; i < nodes.length; i++) {
+                                clickBenignCloseButton(nodes[i]);
                                 if (hideNode(nodes[i])) hidAny = true;
                             }
                         }
@@ -1249,22 +1307,25 @@ object AdBlockManager {
                         if (hostEl && hostEl.isConnected && !containsCaptcha(root)) {
                             var stxt = getCleanText(root);
                             if (stxt.length > 10 && stxt.length < 3500 && antiAdblockTextRe.test(stxt)) {
+                                clickBenignCloseButton(root);
                                 if (hideNode(hostEl)) hidAny = true;
                                 return hidAny;
                             }
                         }
-                        var fixed = root.querySelectorAll('div, section, aside, dialog, [role="dialog"]');
+                        var fixed = root.querySelectorAll('div, section, aside, dialog, [role="dialog"], [aria-modal="true"]');
                         for (var j = 0; j < fixed.length && j < 400; j++) {
                             var node = fixed[j];
                             if (!node || node === document.body || (node.style && node.style.display === 'none')) continue;
+                            var isDialogLike = node.tagName === 'DIALOG' || node.getAttribute('role') === 'dialog' || node.getAttribute('aria-modal') === 'true';
                             var cs = window.getComputedStyle(node);
-                            if (cs.position !== 'fixed' && cs.position !== 'absolute' && node.tagName !== 'DIALOG' && node.getAttribute('role') !== 'dialog') continue;
+                            if (cs.position !== 'fixed' && cs.position !== 'absolute' && !isDialogLike) continue;
                             var z = parseInt(cs.zIndex, 10) || 0;
-                            if (!hostEl && z < 50 && node.tagName !== 'DIALOG' && node.getAttribute('role') !== 'dialog') continue;
+                            if (!hostEl && z < 50 && !isDialogLike) continue;
                             var rect = node.getBoundingClientRect();
-                            if (!hostEl && rect.width < window.innerWidth * 0.35 && rect.height < window.innerHeight * 0.18) continue;
+                            if (!hostEl && !isDialogLike && rect.width < window.innerWidth * 0.35 && rect.height < window.innerHeight * 0.18) continue;
                             var txt = getCleanText(node);
                             if (txt.length > 0 && txt.length < 2200 && antiAdblockTextRe.test(txt)) {
+                                clickBenignCloseButton(node);
                                 if (hideNode(hostEl || node)) hidAny = true;
                             }
                         }
@@ -1331,7 +1392,7 @@ object AdBlockManager {
                         if (capturedShadows.length > 0) {
                             removeOverlays();
                         }
-                    }, 800);
+                    }, 300);
                 } catch(e) {}
 
                 injectCss();
@@ -1352,7 +1413,7 @@ object AdBlockManager {
                         debounce = setTimeout(function() {
                             debounce = null;
                             removeOverlays();
-                        }, 200);
+                        }, 30);
                     });
                     if (document.documentElement) {
                         obs.observe(document.documentElement, { childList: true, subtree: true });

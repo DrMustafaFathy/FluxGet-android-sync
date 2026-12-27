@@ -12,8 +12,6 @@ import android.os.SystemClock
 private const val CROSS_ORIGIN_POPUP_COOLDOWN_MS = 1_500L
 private val lastPopupTimeByTab = mutableMapOf<String, Long>()
 
-private val REDIRECT_HOP_PATH_REGEX = Regex("""/(?:go|out|redirect|jump|hop|r|link|exit|click|ad|pop)(?:/|\?|$)""", RegexOption.IGNORE_CASE)
-
 internal fun MainActivity.showPopupAlertDialog(
     newUrl: String,
     isIncognito: Boolean,
@@ -65,10 +63,10 @@ internal fun MainActivity.showPopupAlertDialog(
         return
     }
 
-    // Same-origin non-anchor JS popups that look like redirect hops (often 302 to rotating ad domains)
-    // ask via compact snackbar while AdBlock is active; normal same-origin popups still open.
+    // Non-anchor same-origin JS popups (e.g. window.open('https://site/hop') -> 302 to rotating ad domain)
+    // ask via compact snackbar on non-immune sites while AdBlock is active; direct <a> taps already opened above.
     if (sameOrigin) {
-        if (adBlockEnabled && !AdBlockManager.isImmuneOrAuthHost(sourceUrl) && isLikelyRedirectHop(newUrl)) {
+        if (adBlockEnabled && !AdBlockManager.isImmuneOrAuthHost(sourceUrl)) {
             uiState.popupAlertRequest = null
             showFluxGetDestinationSnackbar(
                 message = getString(R.string.popup_alert_snackbar_message, sourceHost),
@@ -127,13 +125,6 @@ internal fun MainActivity.showPopupAlertDialog(
         onAllow = onAllow
     )
 }
-
-private fun isLikelyRedirectHop(url: String): Boolean = runCatching {
-    val uri = Uri.parse(url)
-    val path = uri.encodedPath.orEmpty()
-    val query = uri.encodedQuery.orEmpty()
-    REDIRECT_HOP_PATH_REGEX.containsMatchIn(if (query.isEmpty()) path else "$path?$query")
-}.getOrDefault(false)
 
 private fun isSameBaseHost(firstUrl: String?, secondUrl: String?): Boolean {
     if (firstUrl.isNullOrBlank() || secondUrl.isNullOrBlank()) return false
