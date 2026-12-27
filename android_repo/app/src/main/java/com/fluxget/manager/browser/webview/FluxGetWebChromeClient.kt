@@ -29,7 +29,7 @@ class FluxGetWebChromeClient(
     private val onFullscreenShow: (View, CustomViewCallback) -> Unit = { _, _ -> },
     private val onFullscreenHide: () -> Unit = {},
     private val onFileChooser: (ValueCallback<Array<Uri>>, FileChooserParams) -> Boolean = { _, _ -> false },
-    private val onNewWindowRequest: (String, Boolean) -> Unit = { _, _ -> },
+    private val onNewWindowRequest: (String, Boolean, String?) -> Unit = { _, _, _ -> },
     private val isFullscreenActive: () -> Boolean = { false },
     private val onWebPermissionRequest: (PermissionRequest) -> Unit = { it.deny() },
     private val onGeolocationRequest: (String, GeolocationPermissions.Callback) -> Unit = { _, cb -> cb.invoke("", false, false) },
@@ -116,6 +116,14 @@ class FluxGetWebChromeClient(
     ): Boolean {
         val hijackedFullscreenExit = SystemClock.elapsedRealtime() - fullscreenExitedAtMs < FULLSCREEN_EXIT_POPUP_GUARD_MS
         if (resultMsg == null || (!isUserGesture && (isFullscreenActive() || hijackedFullscreenExit))) return false
+        val anchorHitUrl = runCatching {
+            val hit = view.hitTestResult
+            when (hit.type) {
+                WebView.HitTestResult.SRC_ANCHOR_TYPE,
+                WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> hit.extra?.takeIf { it.isNotBlank() }
+                else -> null
+            }
+        }.getOrNull()
         val helperWebView = WebView(view.context)
         val openerProfile = WebProfiles.profileOf(view)
         if (openerProfile != WebProfiles.DEFAULT_ID) WebProfiles.bind(helperWebView, openerProfile)
@@ -147,7 +155,7 @@ class FluxGetWebChromeClient(
                 scheduleRelease()
                 return
             }
-            onNewWindowRequest(url, isUserGesture)
+            onNewWindowRequest(url, isUserGesture, anchorHitUrl)
             scheduleRelease()
         }
         helperWebView.webViewClient = object : WebViewClient() {

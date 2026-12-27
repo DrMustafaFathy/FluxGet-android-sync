@@ -129,7 +129,12 @@ object AdBlockManager {
         "/_ac/",
         "/antiadblock",
         "/anti-adblock",
+        "/anti_adblock",
         "/adblock-detect",
+        "/adblock_detect",
+        "/detect-adblock",
+        "/ad-detect",
+        "/abdetect",
         "/fuckadblock",
         "/blockadblock"
     )
@@ -862,8 +867,48 @@ object AdBlockManager {
 
         return """
             (function() {
-                if (window.__fgAdBlockEngineV4) return;
-                window.__fgAdBlockEngineV4 = true;
+                if (window.__fgAdBlockEngineV5) return;
+                window.__fgAdBlockEngineV5 = true;
+
+                /* Stealth native-function masking via private WeakMap (no own .toString property!) */
+                var origFnToString = Function.prototype.toString;
+                var maskedNativeMap = (typeof WeakMap === 'function') ? new WeakMap() : null;
+                function maskNative(wrapper, origFn) {
+                    if (!wrapper || !origFn) return wrapper;
+                    try {
+                        if (maskedNativeMap) {
+                            var src = origFnToString.call(origFn);
+                            maskedNativeMap.set(wrapper, src);
+                        }
+                        if (typeof origFn.name === 'string') {
+                            Object.defineProperty(wrapper, 'name', { value: origFn.name, configurable: true });
+                        }
+                        if (typeof origFn.length === 'number') {
+                            Object.defineProperty(wrapper, 'length', { value: origFn.length, configurable: true });
+                        }
+                    } catch(e) {}
+                    return wrapper;
+                }
+                if (maskedNativeMap) {
+                    try {
+                        var patchedToString = function toString() {
+                            if (maskedNativeMap.has(this)) {
+                                return maskedNativeMap.get(this);
+                            }
+                            return origFnToString.call(this);
+                        };
+                        maskedNativeMap.set(patchedToString, origFnToString.call(origFnToString));
+                        try {
+                            Object.defineProperty(patchedToString, 'length', { value: 0, configurable: true });
+                        } catch(e) {}
+                        Object.defineProperty(Function.prototype, 'toString', {
+                            value: patchedToString,
+                            writable: true,
+                            enumerable: false,
+                            configurable: true
+                        });
+                    } catch(e) {}
+                }
 
                 var blockedHosts = $blockedHostsJson;
                 var popupPathRe = /\/(popunder|clickunder|afu\.php|apu\.php|aclick|adclick|smartlink|directlink)/i;
@@ -979,9 +1024,7 @@ object AdBlockManager {
                         }
                         return origOpen.apply(window, arguments);
                     };
-                    try {
-                        Object.defineProperty(wrappedOpen, 'toString', { value: function() { return 'function open() { [native code] }'; } });
-                    } catch(e) {}
+                    maskNative(wrappedOpen, origOpen);
                     window.open = wrappedOpen;
 
                     var origClick = HTMLAnchorElement.prototype.click;
@@ -997,15 +1040,13 @@ object AdBlockManager {
                         } catch(e) {}
                         return origClick.apply(this, arguments);
                     };
-                    try {
-                        Object.defineProperty(wrappedClick, 'toString', { value: function() { return 'function click() { [native code] }'; } });
-                    } catch(e) {}
+                    maskNative(wrappedClick, origClick);
                     HTMLAnchorElement.prototype.click = wrappedClick;
 
                     // Guard <form target="_blank" action="https://ad-domain"> popups
                     var origSubmit = HTMLFormElement.prototype.submit;
                     if (origSubmit) {
-                        HTMLFormElement.prototype.submit = function() {
+                        var wrappedSubmit = function() {
                             try {
                                 if (this.target === '_blank' && isCrossOriginUrl(this.action) && !isSafeCrossOriginHost(this.action)) {
                                     return;
@@ -1013,6 +1054,8 @@ object AdBlockManager {
                             } catch(e) {}
                             return origSubmit.apply(this, arguments);
                         };
+                        maskNative(wrappedSubmit, origSubmit);
+                        HTMLFormElement.prototype.submit = wrappedSubmit;
                     }
                     document.addEventListener('submit', function(ev) {
                         try {
@@ -1032,10 +1075,23 @@ object AdBlockManager {
                         if (!el || el.nodeType !== 1) return;
                         try {
                             var a = el.closest ? el.closest('a[href]') : null;
-                            if (a && isAdUrl(a.href)) {
-                                e.preventDefault();
-                                e.stopImmediatePropagation();
-                                return;
+                            if (a) {
+                                if (isAdUrl(a.href)) {
+                                    e.preventDefault();
+                                    e.stopImmediatePropagation();
+                                    return;
+                                }
+                                var acs = window.getComputedStyle(a);
+                                var ar = a.getBoundingClientRect();
+                                var aCovers = ar.width >= window.innerWidth * 0.55 && ar.height >= window.innerHeight * 0.45;
+                                var aInvisible = acs && (parseFloat(acs.opacity) <= 0.05 || (acs.backgroundColor === 'rgba(0, 0, 0, 0)' && !String(a.textContent || '').trim() && a.children.length === 0));
+                                if (aCovers && aInvisible && acs && (acs.position === 'fixed' || acs.position === 'absolute')) {
+                                    e.preventDefault();
+                                    e.stopImmediatePropagation();
+                                    a.style.setProperty('display', 'none', 'important');
+                                    a.style.setProperty('pointer-events', 'none', 'important');
+                                    return;
+                                }
                             }
                             var cs = window.getComputedStyle(el);
                             if (cs && (cs.position === 'fixed' || cs.position === 'absolute')) {
@@ -1044,7 +1100,7 @@ object AdBlockManager {
                                 var r = el.getBoundingClientRect();
                                 var coversMost = r.width >= window.innerWidth * 0.6 && r.height >= window.innerHeight * 0.5;
                                 var isInvisible = (op <= 0.05) || (cs.backgroundColor === 'rgba(0, 0, 0, 0)' && !el.textContent.trim() && el.children.length === 0);
-                                if (z >= 100 && coversMost && isInvisible) {
+                                if (z >= 1 && coversMost && isInvisible) {
                                     e.preventDefault();
                                     e.stopImmediatePropagation();
                                     el.style.setProperty('display', 'none', 'important');
@@ -1057,6 +1113,23 @@ object AdBlockManager {
 
                 /* 3. Stealth Cosmetic CSS (no bait selectors!) + Shadow-DOM Anti-Adblock Wall Remover */
                 var capturedShadows = [];
+                function observeShadowRoot(root) {
+                    try {
+                        if (!root || typeof MutationObserver !== 'function') return;
+                        var sDebounce = null;
+                        var sObs = new MutationObserver(function() {
+                            if (sDebounce) return;
+                            sDebounce = setTimeout(function() {
+                                sDebounce = null;
+                                if (typeof removeOverlays === 'function') removeOverlays();
+                            }, 80);
+                        });
+                        sObs.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden', 'open'] });
+                        return sObs;
+                    } catch(e) {
+                        return null;
+                    }
+                }
                 try {
                     var origAttachShadow = Element.prototype.attachShadow;
                     if (origAttachShadow) {
@@ -1066,19 +1139,23 @@ object AdBlockManager {
                             try {
                                 if (capturedShadows.length > 80) {
                                     capturedShadows = capturedShadows.filter(function(item) {
-                                        return item && item.host && item.host.isConnected;
+                                        if (item && item.host && item.host.isConnected) return true;
+                                        if (item && item.obs && item.obs.disconnect) {
+                                            try { item.obs.disconnect(); } catch(e) {}
+                                        }
+                                        return false;
                                     });
                                 }
-                                capturedShadows.push({ host: this, root: root });
+                                var sObs = observeShadowRoot(root);
+                                capturedShadows.push({ host: this, root: root, obs: sObs });
                                 if (typeof removeOverlays === 'function') {
-                                    setTimeout(removeOverlays, 50);
+                                    setTimeout(removeOverlays, 40);
+                                    setTimeout(removeOverlays, 250);
                                 }
                             } catch(e) {}
                             return root;
                         };
-                        try {
-                            Object.defineProperty(wrappedAttachShadow, 'toString', { value: function() { return 'function attachShadow() { [native code] }'; } });
-                        } catch(e) {}
+                        maskNative(wrappedAttachShadow, origAttachShadow);
                         Element.prototype.attachShadow = wrappedAttachShadow;
                     }
                 } catch(e) {}
@@ -1105,7 +1182,32 @@ object AdBlockManager {
                     '[id*="anti-adblock" i]', '[class*="adblock-warning" i]',
                     '[id*="adblock-warning" i]', '#adblock-notice', '.adblock-notice'
                 ];
-                var antiAdblockTextRe = /(disable (?:your )?ad ?blocker|turn off (?:your )?ad ?blocker|ad ?blocker? detected|please disable ad ?block|we noticed you.?re using an ad ?blocker|whitelist (?:this|our) site|support us by disabling|إيقاف مانع الإعلانات|تعطيل مانع الإعلانات|تم اكتشاف مانع الإعلانات|أوقف مانع الإعلانات)/i;
+                var antiAdblockTextRe = /(disable (?:your )?ad ?block(?:er)?|turn off (?:your )?ad ?block(?:er)?|ad ?block(?:er)?[\s\S]{0,40}detected|detected[\s\S]{0,30}ad ?block(?:er)?|ads? on this site (?:are|were|seem) blocked|please disable ad ?block|we noticed you.?re using an ad ?block|using an ad ?block(?:er)?(?: extension| plugin| app)?|whitelist (?:this|our) site|support us by disabling|إيقاف مانع الإعلانات|تعطيل مانع الإعلانات|تم اكتشاف مانع الإعلانات|أوقف مانع الإعلانات|نلاحظ أنك تستخدم مانع إعلانات|يرجى إيقاف مانع الإعلانات)/i;
+
+                function getCleanText(root) {
+                    try {
+                        if (!root) return '';
+                        if (typeof document.createTreeWalker === 'function') {
+                            var walker = document.createTreeWalker(root, 4, null, false);
+                            var out = '';
+                            var node;
+                            while ((node = walker.nextNode())) {
+                                var p = node.parentNode;
+                                var tag = p && p.tagName ? p.tagName.toUpperCase() : '';
+                                if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT') continue;
+                                var v = node.nodeValue;
+                                if (v) {
+                                    out += ' ' + v;
+                                    if (out.length > 4000) break;
+                                }
+                            }
+                            return out.replace(/\s+/g, ' ').trim();
+                        }
+                        return String(root.textContent || '').replace(/\s+/g, ' ').trim();
+                    } catch(e) {
+                        return '';
+                    }
+                }
 
                 function containsCaptcha(el) {
                     try {
@@ -1121,10 +1223,12 @@ object AdBlockManager {
                     if (!el || el === document.body || el === document.documentElement) return false;
                     if (containsCaptcha(el)) return false;
                     try {
-                        if (el.style && el.style.display === 'none' && el.style.visibility === 'hidden') return false;
+                        var cs = window.getComputedStyle(el);
+                        if (cs && cs.display === 'none' && cs.visibility === 'hidden') return false;
                         el.style.setProperty('display', 'none', 'important');
                         el.style.setProperty('visibility', 'hidden', 'important');
                         el.style.setProperty('pointer-events', 'none', 'important');
+                        el.style.setProperty('opacity', '0', 'important');
                         return true;
                     } catch(e) {
                         return false;
@@ -1141,13 +1245,10 @@ object AdBlockManager {
                                 if (hideNode(nodes[i])) hidAny = true;
                             }
                         }
-                        // For Shadow DOM walls (AntiAdblock Core), check the whole shadow text directly
+                        // For Shadow DOM walls (AntiAdblock Core), inspect visible text only (skipping <style>/<script>)
                         if (hostEl && hostEl.isConnected && !containsCaptcha(root)) {
-                            var stxt = '';
-                            try {
-                                stxt = String(root.textContent || '').trim();
-                            } catch(e) {}
-                            if (stxt.length > 10 && stxt.length < 1800 && antiAdblockTextRe.test(stxt)) {
+                            var stxt = getCleanText(root);
+                            if (stxt.length > 10 && stxt.length < 3500 && antiAdblockTextRe.test(stxt)) {
                                 if (hideNode(hostEl)) hidAny = true;
                                 return hidAny;
                             }
@@ -1159,16 +1260,31 @@ object AdBlockManager {
                             var cs = window.getComputedStyle(node);
                             if (cs.position !== 'fixed' && cs.position !== 'absolute' && node.tagName !== 'DIALOG' && node.getAttribute('role') !== 'dialog') continue;
                             var z = parseInt(cs.zIndex, 10) || 0;
-                            if (z < 50 && node.tagName !== 'DIALOG' && node.getAttribute('role') !== 'dialog') continue;
+                            if (!hostEl && z < 50 && node.tagName !== 'DIALOG' && node.getAttribute('role') !== 'dialog') continue;
                             var rect = node.getBoundingClientRect();
-                            if (rect.width < window.innerWidth * 0.4 && rect.height < window.innerHeight * 0.2) continue;
-                            var txt = (node.innerText || node.textContent || '').trim();
-                            if (txt.length > 0 && txt.length < 1500 && antiAdblockTextRe.test(txt)) {
-                                if (hideNode(node)) hidAny = true;
+                            if (!hostEl && rect.width < window.innerWidth * 0.35 && rect.height < window.innerHeight * 0.18) continue;
+                            var txt = getCleanText(node);
+                            if (txt.length > 0 && txt.length < 2200 && antiAdblockTextRe.test(txt)) {
+                                if (hideNode(hostEl || node)) hidAny = true;
                             }
                         }
                     } catch(e) {}
                     return hidAny;
+                }
+
+                function clearFilterIfBlurred(el) {
+                    if (!el || !el.style) return;
+                    try {
+                        var f = el.style.filter || '';
+                        if (f.indexOf('blur') !== -1) {
+                            el.style.setProperty('filter', 'none', 'important');
+                            return;
+                        }
+                        var cf = window.getComputedStyle(el).filter || '';
+                        if (cf && cf !== 'none' && cf.indexOf('blur') !== -1) {
+                            el.style.setProperty('filter', 'none', 'important');
+                        }
+                    } catch(e) {}
                 }
 
                 function clearBodyLocks() {
@@ -1176,19 +1292,15 @@ object AdBlockManager {
                         if (document.body) {
                             document.body.style.setProperty('overflow', 'auto', 'important');
                             document.body.style.setProperty('pointer-events', 'auto', 'important');
-                            if (document.body.style.filter && document.body.style.filter.indexOf('blur') !== -1) {
-                                document.body.style.setProperty('filter', 'none', 'important');
-                            }
+                            clearFilterIfBlurred(document.body);
                         }
                         if (document.documentElement) {
                             document.documentElement.style.setProperty('overflow', 'auto', 'important');
+                            clearFilterIfBlurred(document.documentElement);
                         }
                         var children = document.body ? document.body.children : [];
-                        for (var k = 0; k < children.length; k++) {
-                            var ch = children[k];
-                            if (ch && ch.style && ch.style.filter && ch.style.filter.indexOf('blur') !== -1) {
-                                ch.style.setProperty('filter', 'none', 'important');
-                            }
+                        for (var k = 0; k < children.length && k < 40; k++) {
+                            clearFilterIfBlurred(children[k]);
                         }
                     } catch(e) {}
                 }
@@ -1199,6 +1311,9 @@ object AdBlockManager {
                         for (var i = capturedShadows.length - 1; i >= 0; i--) {
                             var entry = capturedShadows[i];
                             if (!entry || !entry.host || !entry.host.isConnected) {
+                                if (entry && entry.obs && entry.obs.disconnect) {
+                                    try { entry.obs.disconnect(); } catch(e) {}
+                                }
                                 capturedShadows.splice(i, 1);
                                 continue;
                             }
@@ -1209,6 +1324,15 @@ object AdBlockManager {
                         clearBodyLocks();
                     }
                 }
+
+                try {
+                    setInterval(function() {
+                        if (document.visibilityState === 'hidden') return;
+                        if (capturedShadows.length > 0) {
+                            removeOverlays();
+                        }
+                    }, 800);
+                } catch(e) {}
 
                 injectCss();
                 if (document.readyState === 'loading') {

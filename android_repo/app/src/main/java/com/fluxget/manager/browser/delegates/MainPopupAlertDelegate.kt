@@ -12,11 +12,14 @@ import android.os.SystemClock
 private const val CROSS_ORIGIN_POPUP_COOLDOWN_MS = 1_500L
 private val lastPopupTimeByTab = mutableMapOf<String, Long>()
 
+private val REDIRECT_HOP_PATH_REGEX = Regex("""/(?:go|out|redirect|jump|hop|r|link|exit|click|ad|pop)(?:/|\?|$)""", RegexOption.IGNORE_CASE)
+
 internal fun MainActivity.showPopupAlertDialog(
     newUrl: String,
     isIncognito: Boolean,
     sourceTabId: String? = null,
-    isUserGesture: Boolean = false
+    isUserGesture: Boolean = false,
+    anchorHitUrl: String? = null
 ) {
     if (uiState.isFullscreen && !isUserGesture) return
     val sourceTab = tabManager.find(sourceTabId) ?: tabManager.activeTab
@@ -27,17 +30,9 @@ internal fun MainActivity.showPopupAlertDialog(
         return
     }
 
-    // Throttle rapid cross-origin popup bursts from the same tab while AdBlock is active
+    val adBlockEnabled = AdBlockManager.isMasterEnabled(applicationContext)
     val sameOrigin = isSameOrigin(sourceUrl, newUrl)
-    if (!sameOrigin && AdBlockManager.isMasterEnabled(applicationContext)) {
-        val tabKey = sourceTabId ?: sourceTab?.id ?: ""
-        val now = SystemClock.elapsedRealtime()
-        val last = lastPopupTimeByTab[tabKey] ?: 0L
-        if (now - last < CROSS_ORIGIN_POPUP_COOLDOWN_MS) {
-            return
-        }
-        lastPopupTimeByTab[tabKey] = now
-    }
+    val matchesAnchorHit = isUserGesture && isSameBaseHost(anchorHitUrl, newUrl)
 
     val sourceHost = sourceUrl
         ?.let { Uri.parse(it).host?.takeIf { h -> h.isNotEmpty() } ?: it }
@@ -57,14 +52,49 @@ internal fun MainActivity.showPopupAlertDialog(
         }
     }
 
-    if (sameOrigin || (isUserGesture && AdBlockManager.isImmuneOrAuthHost(newUrl))) {
+    // Direct user tap on a real visible non-ad <a href target="_blank"> link opens immediately
+    // (avoids holding legitimate download/mirror links hostage behind the popup snackbar).
+    if (matchesAnchorHit) {
         onAllow()
         return
     }
 
-    // Strict on-click popup protection: even on user gesture, unknown cross-origin popups
-    // (common with rotating throwaway ad domains) ask via a compact bar instead of hijacking tabs.
-    if (isUserGesture && !sameOrigin && AdBlockManager.isMasterEnabled(applicationContext)) {
+    // Immune/auth destinations (OAuth, payment, etc.) triggered by gesture open directly
+    if (isUserGesture && AdBlockManager.isImmuneOrAuthHost(newUrl)) {
+        onAllow()
+        return
+    }
+
+    // Same-origin non-anchor JS popups that look like redirect hops (often 302 to rotating ad domains)
+    // ask via compact snackbar while AdBlock is active; normal same-origin popups still open.
+    if (sameOrigin) {
+        if (adBlockEnabled && !AdBlockManager.isImmuneOrAuthHost(sourceUrl) && isLikelyRedirectHop(newUrl)) {
+            uiState.popupAlertRequest = null
+            showFluxGetDestinationSnackbar(
+                message = getString(R.string.popup_alert_snackbar_message, sourceHost),
+                destination = newUrl,
+                actionLabel = getString(R.string.popup_alert_snackbar_action),
+                onAction = onAllow
+            )
+            return
+        }
+        onAllow()
+        return
+    }
+
+    // Throttle rapid untrusted cross-origin popup bursts (never blocks real anchor clicks above)
+    if (adBlockEnabled) {
+        val tabKey = sourceTabId ?: sourceTab?.id ?: ""
+        val now = SystemClock.elapsedRealtime()
+        val last = lastPopupTimeByTab[tabKey] ?: 0L
+        if (now - last < CROSS_ORIGIN_POPUP_COOLDOWN_MS) {
+            return
+        }
+        lastPopupTimeByTab[tabKey] = now
+    }
+
+    // Strict on-click popup protection for non-anchor cross-origin JS popups (e.g. window.open)
+    if (isUserGesture && adBlockEnabled) {
         uiState.popupAlertRequest = null
         showFluxGetDestinationSnackbar(
             message = getString(R.string.popup_alert_snackbar_message, sourceHost),
@@ -96,6 +126,32 @@ internal fun MainActivity.showPopupAlertDialog(
         newUrl = newUrl,
         onAllow = onAllow
     )
+}
+
+private fun isLikelyRedirectHop(url: String): Boolean = runCatching {
+    val uri = Uri.parse(url)
+    val path = uri.encodedPath.orEmpty()
+    val query = uri.encodedQuery.orEmpty()
+    REDIRECT_HOP_PATH_REGEX.containsMatchIn(if (query.isEmpty()) path else "$path?$query")
+}.getOrDefault(false)
+
+private fun isSameBaseHost(firstUrl: String?, secondUrl: String?): Boolean {
+    if (firstUrl.isNullOrBlank() || secondUrl.isNullOrBlank()) return false
+    return runCatching {
+        val a = Uri.parse(firstUrl)
+        val b = Uri.parse(secondUrl)
+        val aScheme = a.scheme?.lowercase() ?: return false
+        val bScheme = b.scheme?.lowercase() ?: return false
+        if ((aScheme != "http" && aScheme != "https") || (bScheme != "http" && bScheme != "https")) return false
+        val aHost = a.host?.lowercase()?.removePrefix("www.")?.takeIf { it.isNotEmpty() } ?: return false
+        val bHost = b.host?.lowercase()?.removePrefix("www.")?.takeIf { it.isNotEmpty() } ?: return false
+        if (aHost == bHost) return true
+        val aParts = aHost.split('.')
+        val bParts = bHost.split('.')
+        val aBase = if (aParts.size <= 2) aHost else aParts.takeLast(2).joinToString(".")
+        val bBase = if (bParts.size <= 2) bHost else bParts.takeLast(2).joinToString(".")
+        aBase == bBase
+    }.getOrDefault(false)
 }
 
 private fun isSameOrigin(sourceUrl: String?, targetUrl: String): Boolean {

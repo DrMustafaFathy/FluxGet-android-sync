@@ -429,9 +429,9 @@ private fun MainActivity.bindTab(tab: BrowserTab) {
         isCustomJsDialogsEnabled = { isCustomJsDialogsEnabled() },
         onJsDialog = { request -> onJsDialogRequest(request) },
         isFullscreenActive = { uiState.isFullscreen },
-        onNewWindowRequest = { newUrl, isUserGesture ->
+        onNewWindowRequest = { newUrl, isUserGesture, anchorHitUrl ->
             if (!(isActive() && openOutsideLinkScope(newUrl, tab.profileId))) {
-                showPopupAlertDialog(newUrl, tab.isIncognito, tab.id, isUserGesture)
+                showPopupAlertDialog(newUrl, tab.isIncognito, tab.id, isUserGesture, anchorHitUrl)
             }
         }
     )
