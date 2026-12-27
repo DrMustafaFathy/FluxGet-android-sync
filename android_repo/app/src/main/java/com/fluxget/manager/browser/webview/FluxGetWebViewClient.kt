@@ -19,6 +19,7 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import com.fluxget.manager.R
+import com.fluxget.manager.browser.adblock.AdBlockManager
 import com.fluxget.manager.browser.dialogs.HttpAuthRequest
 import com.fluxget.manager.browser.dialogs.HttpsOnlyRequest
 import com.fluxget.manager.browser.dialogs.SslWarningRequest
@@ -133,6 +134,10 @@ class FluxGetWebViewClient(
             it.syncHistoryState()
             it.translator.onPageStarted(url)
         }
+        if (isWebContentUrl(url) && AdBlockManager.isMasterEnabled(view.context.applicationContext)) {
+            val stealthJs = AdBlockManager.getStealthDefuserJs()
+            if (stealthJs.isNotEmpty()) view.evaluateJavascript(stealthJs, null)
+        }
         if (isActive()) onPageStartedCallback(url)
     }
 
@@ -145,6 +150,10 @@ class FluxGetWebViewClient(
         MediaCaptureStore.updatePageUrl(tabId, url)
         onMediaNavigationChanged(tabId, url, isActive())
         onTabUrlUpdatedCallback(view, url)
+        if (isWebContentUrl(url) && AdBlockManager.isMasterEnabled(view.context.applicationContext)) {
+            val injectionJs = AdBlockManager.getPageInjectionJs()
+            if (injectionJs.isNotEmpty()) view.evaluateJavascript(injectionJs, null)
+        }
         (view as? FluxGetWebView)?.let {
             it.onBackHistoryPageFinished()
             it.pageState.onFinished()
@@ -154,6 +163,12 @@ class FluxGetWebViewClient(
             it.detectManifest(url)
         }
         if (isActive()) onPageFinishedCallback(url) else view.evaluateJavascript(TabMediaControl.PAUSE_SCRIPT, null)
+    }
+
+    private fun isWebContentUrl(url: String): Boolean {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return false
+        val scheme = uri.scheme?.lowercase()
+        return (scheme == "http" || scheme == "https") && uri.host != FLUXGET_HOME_HOST
     }
 
     override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
@@ -474,6 +489,8 @@ class FluxGetWebViewClient(
                 return WebResourceResponse("text/html", "utf-8", ByteArrayInputStream(ByteArray(0)))
             }
         }
+
+        AdBlockManager.interceptRequest(view.context.applicationContext, request)?.let { return it }
 
         if (prefs[MediaCapturePrefs.ENABLED]) {
             MediaCaptureDetector.onRequestObserved(getTabId(), cachedPageUrl, request)

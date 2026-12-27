@@ -237,6 +237,11 @@ private fun menuEntryFor(
             onClick = actions.onDesktopMode,
             onLongClick = actions.onOpenDesktopModeSettings
         )
+        CustomizableMenuItem.AD_BLOCKER -> MenuEntryUi(
+            item, item.icon(), label,
+            checked = snapshot.isAdBlockerEnabled,
+            onClick = actions.onAdBlocker
+        )
         CustomizableMenuItem.MUTE_TAB -> if (snapshot.canToggleTabMute) {
             MenuEntryUi(
                 item,

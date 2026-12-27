@@ -14,6 +14,7 @@ import com.fluxget.manager.util.loadMeasurementSystemPreference
 import java.lang.ref.WeakReference
 import com.fluxget.manager.ui.theme.AppearancePrefs
 import com.fluxget.manager.util.get
+import com.fluxget.manager.browser.adblock.AdBlockManager
 import com.fluxget.manager.browser.network.NetworkSwitchMonitor
 import com.fluxget.manager.downloads.FluxGetDownloadManager
 import com.fluxget.manager.downloads.LiveDownloadCard
@@ -41,6 +42,7 @@ class FluxGetApplication : Application() {
         DataSaverMode.register(this)
         NetworkSwitchMonitor.register(this)
         PrivacyGuard.install(this)
+        AdBlockManager.init(this)
         SearchWidgetUpdater.install(this)
         DownloadsWidgetUpdater.install(this)
         FluxGetDownloadManager.init(this)

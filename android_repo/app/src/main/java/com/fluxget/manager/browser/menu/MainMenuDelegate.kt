@@ -2,12 +2,14 @@ package com.fluxget.manager.browser.menu
 
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import com.fluxget.manager.R
 import com.fluxget.manager.blocker.WebsiteBlocker
 import com.fluxget.manager.blocker.WebsiteBlockerActivity
 import com.fluxget.manager.bookmarks.BookmarkManager
 import com.fluxget.manager.bookmarks.BookmarksActivity
 import com.fluxget.manager.browser.MainActivity
+import com.fluxget.manager.browser.adblock.AdBlockManager
 import com.fluxget.manager.browser.delegates.applyDataSaverSiteState
 import com.fluxget.manager.browser.delegates.exitFluxGet
 import com.fluxget.manager.browser.delegates.navGoBack
@@ -86,6 +88,7 @@ internal data class BrowserMenuSnapshot(
     val isMediaCaptureEnabled: Boolean,
     val isUserScriptsEnabled: Boolean,
     val isWebsiteBlockerEnabled: Boolean,
+    val isAdBlockerEnabled: Boolean = true,
     val canCreateShortcut: Boolean,
     val canToggleTabMute: Boolean,
     val isTabMuted: Boolean,
@@ -133,6 +136,7 @@ internal class BrowserMenuActions(
     val onToggleTabMute: () -> Unit = {},
     val onWebsiteBlocker: () -> Unit = {},
     val onOpenWebsiteBlockerSettings: () -> Unit = {},
+    val onAdBlocker: () -> Unit = {},
     val onCookiesControl: () -> Unit = {},
     val onTranslate: () -> Unit = {},
     val onOpenTranslationSettings: () -> Unit = {},
@@ -174,6 +178,7 @@ internal fun MainActivity.buildMenuSnapshot(previous: BrowserMenuSnapshot?): Bro
         isMediaCaptureEnabled = prefs[MediaCapturePrefs.ENABLED],
         isUserScriptsEnabled = UserScriptState.isEnabled(this),
         isWebsiteBlockerEnabled = prefs[WebsiteBlocker.ENABLED],
+        isAdBlockerEnabled = AdBlockManager.isMasterEnabled(this),
         canCreateShortcut = currentUrl.isNotEmpty(),
         canToggleTabMute = wv?.audioState?.let { it.audible || it.muted } == true,
         isTabMuted = wv?.audioState?.muted == true,
@@ -243,6 +248,7 @@ internal fun MainActivity.buildMenuActions(dismiss: () -> Unit): BrowserMenuActi
     onToggleTabMute = { dismiss(); tabManager.activeTab?.let { toggleTabMute(it.id) } },
     onWebsiteBlocker = { dismiss(); toggleWebsiteBlocker() },
     onOpenWebsiteBlockerSettings = { dismiss(); startActivity(Intent(this, WebsiteBlockerActivity::class.java)) },
+    onAdBlocker = { dismiss(); toggleAdBlocker() },
     onCookiesControl = { dismiss(); openCookiesControl() },
     onTranslate = { dismiss(); openTranslatePage() },
     onOpenTranslationSettings = { dismiss(); openTranslationSettings() },
@@ -335,6 +341,21 @@ private fun MainActivity.toggleWebsiteBlocker() {
         )
     } else {
         prefs[WebsiteBlocker.ENABLED] = true
+    }
+}
+
+private fun MainActivity.toggleAdBlocker() {
+    val enabled = AdBlockManager.toggleMasterEnabled(this)
+    Toast.makeText(
+        this,
+        if (enabled) R.string.ad_blocker_enabled_toast else R.string.ad_blocker_disabled_toast,
+        Toast.LENGTH_SHORT
+    ).show()
+    val currentUrl = tabManager.activeTab?.webView?.url
+    if (!currentUrl.isNullOrEmpty() && !isFluxGetHomeUrl(currentUrl) &&
+        (currentUrl.startsWith("http://") || currentUrl.startsWith("https://"))
+    ) {
+        reloadActiveTabWithHeaders()
     }
 }
 

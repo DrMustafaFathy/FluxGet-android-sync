@@ -1600,6 +1600,9 @@
     <string name="menu_data_saver">توفير البيانات</string>
     <string name="menu_quiver_guard">Quiver Guard</string>
     <string name="menu_website_blocker">حاجب المواقع</string>
+    <string name="menu_ad_blocker">حظر الإعلانات</string>
+    <string name="ad_blocker_enabled_toast">تم تفعيل حظر الإعلانات</string>
+    <string name="ad_blocker_disabled_toast">تم إيقاف حظر الإعلانات</string>
     <string name="about_webview_label">WEBVIEW</string>
     <string name="about_webview_info">%1$s\n%2$s\nv%3$s</string>
     <string name="about_webview_unavailable">غير متاح</string>

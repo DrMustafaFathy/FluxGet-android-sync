@@ -1583,6 +1583,9 @@
     <string name="menu_data_saver">Data Saver</string>
     <string name="menu_quiver_guard">Quiver Guard</string>
     <string name="menu_website_blocker">Website Blocker</string>
+    <string name="menu_ad_blocker">Ad Blocker</string>
+    <string name="ad_blocker_enabled_toast">Ad blocker enabled</string>
+    <string name="ad_blocker_disabled_toast">Ad blocker disabled</string>
     <string name="about_webview_label">WEBVIEW</string>
     <string name="about_webview_info">%1$s\n%2$s\nv%3$s</string>
     <string name="about_webview_unavailable">Unavailable</string>

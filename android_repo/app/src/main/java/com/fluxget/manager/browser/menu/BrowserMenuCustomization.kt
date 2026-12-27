@@ -11,6 +11,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.automirrored.filled.AddToHomeScreen
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Contrast
@@ -47,6 +48,7 @@ enum class CustomizableMenuItem(val id: String, val defaultSection: MenuSection)
     FIND_IN_PAGE("find_in_page", MenuSection.LIST),
     TRANSLATE("translate", MenuSection.TOGGLES),
     DESKTOP_MODE("desktop_mode", MenuSection.TOGGLES),
+    AD_BLOCKER("ad_blocker", MenuSection.TOGGLES),
     MUTE_TAB("mute_tab", MenuSection.LIST),
     EXIT("exit", MenuSection.LIST),
     NEW_PROFILE_TAB("new_profile_tab", MenuSection.HIDDEN),
@@ -156,6 +158,7 @@ fun CustomizableMenuItem.icon(): ImageVector = when (this) {
     CustomizableMenuItem.GRABBER -> Icons.Filled.TravelExplore
     CustomizableMenuItem.USER_SCRIPTS -> Icons.Filled.Code
     CustomizableMenuItem.WEBSITE_BLOCKER -> Icons.Filled.Shield
+    CustomizableMenuItem.AD_BLOCKER -> Icons.Filled.Block
     CustomizableMenuItem.BOOKMARKS -> Icons.Filled.BookmarkBorder
     CustomizableMenuItem.HISTORY -> Icons.Filled.History
     CustomizableMenuItem.READER_MODE -> Icons.AutoMirrored.Filled.ChromeReaderMode
@@ -183,6 +186,7 @@ fun CustomizableMenuItem.titleRes(): Int = when (this) {
     CustomizableMenuItem.GRABBER -> R.string.menu_grabber
     CustomizableMenuItem.USER_SCRIPTS -> R.string.user_scripts_title
     CustomizableMenuItem.WEBSITE_BLOCKER -> R.string.menu_website_blocker
+    CustomizableMenuItem.AD_BLOCKER -> R.string.menu_ad_blocker
     CustomizableMenuItem.BOOKMARKS -> R.string.menu_bookmarks
     CustomizableMenuItem.HISTORY -> R.string.menu_history
     CustomizableMenuItem.READER_MODE -> R.string.reader_mode
