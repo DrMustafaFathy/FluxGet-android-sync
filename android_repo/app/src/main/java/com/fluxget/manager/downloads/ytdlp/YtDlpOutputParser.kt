@@ -3,45 +3,48 @@ package com.fluxget.manager.downloads.ytdlp
 import kotlin.math.roundToLong
 
 /**
- * Pure-Kotlin parser rebuilt from scratch for both native `yt-dlp` and `aria2c` progress output,
- * stream boundary markers (`Destination:`), post-processing phases, and error classification.
+ * Parses real stdout/stderr lines from native `yt-dlp` into structured progress, phase, and error events.
  */
 object YtDlpOutputParser {
 
-    private val DESTINATION_REGEX = Regex("""\[download]\s+Destination:\s+(.+)""", RegexOption.IGNORE_CASE)
-    private val ALREADY_DOWNLOADED_REGEX = Regex("""\[download]\s+(.+?)\s+has already been downloaded""", RegexOption.IGNORE_CASE)
-
-    // Matches native yt-dlp progress lines including "~", "Unknown B/s", and optional ETA.
-    private val YTDLP_PROGRESS_REGEX = Regex(
+    private val PROGRESS_REGEX = Regex(
         """\[download]\s+(\d+(?:\.\d+)?)%\s+of\s+~?\s*(\d+(?:\.\d+)?)\s*([KMGTP]?i?B)(?:\s+at\s+(?:(\d+(?:\.\d+)?)\s*([KMGTP]?i?B)/s|Unknown(?:\s+B/s)?))?(?:\s+ETA\s+(\d+:\d{2}(?::\d{2})?|Unknown))?""",
         RegexOption.IGNORE_CASE
     )
 
-    // Matches yt-dlp percentage-only lines (e.g. when total size is momentarily unknown).
-    private val YTDLP_PERCENT_ONLY_REGEX = Regex(
+    private val PERCENT_ONLY_REGEX = Regex(
         """\[download]\s+(\d+(?:\.\d+)?)%""",
         RegexOption.IGNORE_CASE
     )
 
-    // Matches aria2c progress lines: [#2089b0 400.0KiB/33.2MiB(1%) CN:8 DL:1.8MiB ETA:4m51s]
-    private val ARIA2_PROGRESS_REGEX = Regex(
-        """\[#[0-9a-fA-F]+\s+(\d+(?:\.\d+)?)\s*([KMGTP]?i?B)\s*/\s*(\d+(?:\.\d+)?)\s*([KMGTP]?i?B)\s*\((\d+(?:\.\d+)?)%\)(?:.*?DL:\s*(\d+(?:\.\d+)?)\s*([KMGTP]?i?B))?(?:.*?ETA:\s*([0-9dhms]+))?""",
+    private val DESTINATION_REGEX = Regex("""\[download]\s+Destination:\s+(.+)""", RegexOption.IGNORE_CASE)
+    private val ALREADY_DOWNLOADED_REGEX = Regex("""\[download]\s+(.+?)\s+has already been downloaded""", RegexOption.IGNORE_CASE)
+
+    private val AUDIO_FORMAT_HINT_REGEX = Regex(
+        """\.f(139|140|141|249|250|251|599|600)\b|\.(m4a|mp3|opus|ogg|aac|wav|flac)$""",
         RegexOption.IGNORE_CASE
     )
+
+    fun isAudioStreamPath(path: String): Boolean = AUDIO_FORMAT_HINT_REGEX.containsMatchIn(path)
 
     fun parseLine(line: String?): YtDlpProgress? {
         if (line.isNullOrBlank()) return null
         val trimmed = line.trim()
 
-        if (trimmed.startsWith("[Merger]", true) ||
-            trimmed.contains("Merging formats into", true) ||
-            trimmed.startsWith("[Fixup", true)
-        ) {
-            return YtDlpProgress.Merging(trimmed)
-        }
-
         if (trimmed.startsWith("[ExtractAudio]", true) || trimmed.contains("Extracting audio", true)) {
             return YtDlpProgress.ExtractingAudio(trimmed)
+        }
+
+        if (trimmed.startsWith("[Merger]", true) ||
+            trimmed.startsWith("[EmbedThumbnail]", true) ||
+            trimmed.startsWith("[Metadata]", true) ||
+            trimmed.startsWith("[ffmpeg]", true) ||
+            trimmed.startsWith("[VideoRemuxer]", true) ||
+            trimmed.startsWith("[VideoConvertor]", true) ||
+            trimmed.startsWith("[Fixup", true) ||
+            trimmed.contains("Merging formats into", true)
+        ) {
+            return YtDlpProgress.Merging(trimmed)
         }
 
         DESTINATION_REGEX.find(trimmed)?.let { m ->
@@ -54,24 +57,7 @@ object YtDlpOutputParser {
             if (path.isNotEmpty()) return YtDlpProgress.StreamAlreadyDownloaded(path)
         }
 
-        ARIA2_PROGRESS_REGEX.find(trimmed)?.let { m ->
-            val downloaded = parseBytes(m.groupValues[1], m.groupValues[2])
-            val total = parseBytes(m.groupValues[3], m.groupValues[4])
-            val pct = m.groupValues[5].toFloatOrNull()?.coerceIn(0f, 100f) ?: 0f
-            val speed = if (m.groupValues[6].isNotEmpty() && m.groupValues[7].isNotEmpty()) {
-                parseBytes(m.groupValues[6], m.groupValues[7])
-            } else null
-            val eta = parseAria2EtaSeconds(m.groupValues[8])
-            return YtDlpProgress.Downloading(
-                percent = pct,
-                downloadedBytes = downloaded,
-                totalBytes = total,
-                speedBytesPerSec = speed,
-                etaSeconds = eta
-            )
-        }
-
-        YTDLP_PROGRESS_REGEX.find(trimmed)?.let { m ->
+        PROGRESS_REGEX.find(trimmed)?.let { m ->
             val pct = m.groupValues[1].toFloatOrNull()?.coerceIn(0f, 100f) ?: return null
             val total = parseBytes(m.groupValues[2], m.groupValues[3])
             val downloaded = total?.let { ((it * pct) / 100.0).roundToLong() }
@@ -88,7 +74,7 @@ object YtDlpOutputParser {
             )
         }
 
-        YTDLP_PERCENT_ONLY_REGEX.find(trimmed)?.let { m ->
+        PERCENT_ONLY_REGEX.find(trimmed)?.let { m ->
             val pct = m.groupValues[1].toFloatOrNull()?.coerceIn(0f, 100f) ?: return null
             return YtDlpProgress.Downloading(
                 percent = pct,
@@ -134,6 +120,7 @@ object YtDlpOutputParser {
                 YtDlpErrorKind.UNAVAILABLE
             lower.contains("unable to download webpage") || lower.contains("timed out") ||
                 lower.contains("timeout") || lower.contains("connection reset") ||
+                lower.contains("unable to resolve host") ||
                 lower.contains("temporary failure in name resolution") ||
                 lower.contains("network is unreachable") || lower.contains("no address associated") ||
                 lower.contains("http error 5") || lower.contains("http error 429") ->
@@ -168,24 +155,6 @@ object YtDlpOutputParser {
             3 -> parts[0] * 3600L + parts[1] * 60L + parts[2]
             else -> null
         }
-    }
-
-    private fun parseAria2EtaSeconds(raw: String): Long? {
-        if (raw.isBlank()) return null
-        var total = 0L
-        var matched = false
-        for (m in Regex("""(\d+)([dhms])""", RegexOption.IGNORE_CASE).findAll(raw)) {
-            val v = m.groupValues[1].toLongOrNull() ?: continue
-            matched = true
-            total += when (m.groupValues[2].lowercase()) {
-                "d" -> v * 86400L
-                "h" -> v * 3600L
-                "m" -> v * 60L
-                "s" -> v
-                else -> 0L
-            }
-        }
-        return if (matched) total else null
     }
 
     private fun extractErrorLine(text: String): String {
