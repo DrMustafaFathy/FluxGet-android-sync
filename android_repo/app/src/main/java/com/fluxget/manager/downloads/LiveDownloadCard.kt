@@ -364,24 +364,36 @@ internal object LiveDownloadCard {
         val primaryAlpha = if (display.isComplete || display.isFailed || display.canToggle) 255 else 110
         val categoryIcon = categoryIconRes(item)
         val hasMultiple = totalCount > 1
+        val percentText = if (!display.indeterminate) "${display.progress}%" else ""
+        val cleanSubtitle = if (percentText.isNotEmpty()) {
+            display.shadeSubtitle
+                .replace(" \u2022 $percentText", "")
+                .replace("$percentText \u2022 ", "")
+                .trim()
+        } else {
+            display.shadeSubtitle
+        }
 
         val expanded = RemoteViews(context.packageName, R.layout.notification_download_island).apply {
             setImageViewResource(R.id.island_thumb, categoryIcon)
             setTextViewText(R.id.island_title, item.filename)
             setImageViewResource(R.id.island_status_badge, display.badgeRes)
-            setTextViewText(R.id.island_subtitle, display.shadeSubtitle)
+            setTextViewText(R.id.island_subtitle, cleanSubtitle)
+
+            if (percentText.isNotEmpty()) {
+                setViewVisibility(R.id.island_percent, View.VISIBLE)
+                setTextViewText(R.id.island_percent, percentText)
+            } else {
+                setViewVisibility(R.id.island_percent, View.GONE)
+            }
 
             if (hasMultiple) {
-                setViewVisibility(R.id.island_counter, View.VISIBLE)
-                setTextViewText(R.id.island_counter, "${index + 1}/$totalCount")
-                setInt(R.id.island_prev, "setImageAlpha", 255)
-                setInt(R.id.island_next, "setImageAlpha", 255)
+                setViewVisibility(R.id.island_pager, View.VISIBLE)
+                setTextViewText(R.id.island_counter, "${index + 1} / $totalCount")
                 setOnClickPendingIntent(R.id.island_prev, prevPi)
                 setOnClickPendingIntent(R.id.island_next, nextPi)
             } else {
-                setViewVisibility(R.id.island_counter, View.GONE)
-                setInt(R.id.island_prev, "setImageAlpha", 82)
-                setInt(R.id.island_next, "setImageAlpha", 82)
+                setViewVisibility(R.id.island_pager, View.GONE)
                 setOnClickPendingIntent(R.id.island_prev, noopPendingIntent(context))
                 setOnClickPendingIntent(R.id.island_next, noopPendingIntent(context))
             }
@@ -392,12 +404,12 @@ internal object LiveDownloadCard {
                     R.id.island_progress_bar,
                     renderGlowingProgressBitmap(
                         widthPx = 640,
-                        heightPx = 42,
-                        trackHeight = 7.5f,
-                        padX = 18f,
-                        beamLength = 120f,
-                        outerGlowRadius = 20f,
-                        dotRadius = 5.8f,
+                        heightPx = 32,
+                        trackHeight = 6.5f,
+                        padX = 14f,
+                        beamLength = 96f,
+                        outerGlowRadius = 15f,
+                        dotRadius = 4.6f,
                         drawStreak = true,
                         progress = display.progress,
                         indeterminate = display.indeterminate,
@@ -417,8 +429,9 @@ internal object LiveDownloadCard {
                 setViewVisibility(R.id.island_open, View.VISIBLE)
                 setOnClickPendingIntent(R.id.island_open, if (display.isComplete) openItemPi else openListPi)
             }
-            setImageViewResource(R.id.island_primary, primaryIcon)
-            setInt(R.id.island_primary, "setImageAlpha", primaryAlpha)
+            setImageViewResource(R.id.island_primary_icon, primaryIcon)
+            setInt(R.id.island_primary_icon, "setImageAlpha", primaryAlpha)
+            setTextViewText(R.id.island_primary_label, primaryDesc)
             setContentDescription(R.id.island_primary, primaryDesc)
             setOnClickPendingIntent(R.id.island_primary, primaryPi)
             setOnClickPendingIntent(R.id.island_dismiss, dismissPi)
@@ -427,7 +440,14 @@ internal object LiveDownloadCard {
         val collapsed = RemoteViews(context.packageName, R.layout.notification_download_island_collapsed).apply {
             setImageViewResource(R.id.island_thumb, categoryIcon)
             setTextViewText(R.id.island_title, item.filename)
-            setTextViewText(R.id.island_subtitle, display.shadeSubtitle)
+            setTextViewText(R.id.island_subtitle, cleanSubtitle)
+
+            if (percentText.isNotEmpty()) {
+                setViewVisibility(R.id.island_percent, View.VISIBLE)
+                setTextViewText(R.id.island_percent, percentText)
+            } else {
+                setViewVisibility(R.id.island_percent, View.GONE)
+            }
 
             if (showProgress) {
                 setViewVisibility(R.id.island_progress_bar, View.VISIBLE)
@@ -435,12 +455,12 @@ internal object LiveDownloadCard {
                     R.id.island_progress_bar,
                     renderGlowingProgressBitmap(
                         widthPx = 480,
-                        heightPx = 24,
-                        trackHeight = 5.5f,
+                        heightPx = 22,
+                        trackHeight = 5f,
                         padX = 10f,
-                        beamLength = 70f,
-                        outerGlowRadius = 11f,
-                        dotRadius = 3.8f,
+                        beamLength = 64f,
+                        outerGlowRadius = 10f,
+                        dotRadius = 3.4f,
                         drawStreak = false,
                         progress = display.progress,
                         indeterminate = display.indeterminate,
