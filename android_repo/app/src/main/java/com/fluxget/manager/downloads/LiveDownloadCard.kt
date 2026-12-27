@@ -33,10 +33,12 @@ import com.fluxget.manager.util.formatFileSize
 import com.fluxget.manager.util.ignoreErrors
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 internal object LiveDownloadCard {
 
     const val NOTIFICATION_ID = 9002
+    const val LIVE_GROUP_KEY = "com.fluxget.manager.downloads.LIVE"
 
     private const val EXTRA_REQUEST_PROMOTED_ONGOING = "android.requestPromotedOngoing"
     private const val PREF_SELECTED_ID = "live_card_selected_id"
@@ -59,6 +61,7 @@ internal object LiveDownloadCard {
     private const val REQ_NEXT = 90102
     private const val REQ_DISMISS = 90103
     private const val REQ_NOOP = 90104
+    private const val REQ_DISMISS_CURRENT = 90105
 
     // Opaque RGB colors required for Android 16 / ColorOS ProgressStyle segments.
     private val SEGMENT_ACTIVE_FILL = Color.rgb(0xFF, 0xFF, 0xFF)
@@ -66,8 +69,15 @@ internal object LiveDownloadCard {
     private val SEGMENT_TRACK = Color.rgb(0x3D, 0x45, 0x4C)
 
     private val recentlyFinishedIds = ConcurrentHashMap.newKeySet<Int>()
+    private val dismissedItemIds = ConcurrentHashMap.newKeySet<Int>()
+    private val lastStatusById = ConcurrentHashMap<Int, DownloadStatus>()
+    private val lastEventSeqById = ConcurrentHashMap<Int, Long>()
+    private val eventSeq = AtomicLong(0L)
     private val lastItemPostAt = ConcurrentHashMap<Int, Long>()
     private val globalPosts = ArrayDeque<Long>()
+
+    @Volatile
+    private var statusTrackingSeeded = false
 
     private val artworkCache = ConcurrentHashMap<Int, Bitmap>()
     private val orbIconCache = ConcurrentHashMap<Boolean, Icon>()
@@ -130,6 +140,8 @@ internal object LiveDownloadCard {
     fun focusItem(context: Context, id: Int) {
         val app = context.applicationContext
         recentlyFinishedIds.remove(id)
+        dismissedItemIds.remove(id)
+        lastEventSeqById[id] = eventSeq.incrementAndGet()
         saveSelectedId(app, id)
         setDismissed(app, false)
     }
@@ -137,23 +149,46 @@ internal object LiveDownloadCard {
     fun onDownloadStarted(context: Context, id: Int) {
         val app = context.applicationContext
         recentlyFinishedIds.remove(id)
+        dismissedItemIds.remove(id)
+        lastEventSeqById[id] = eventSeq.incrementAndGet()
+        saveSelectedId(app, id)
         setDismissed(app, false)
-        val items = eligibleItems()
-        val savedId = loadSelectedId(app)
-        if (items.none { it.id == savedId }) {
-            saveSelectedId(app, id)
-        }
     }
 
     fun markRecentlyFinished(context: Context, id: Int) {
         val app = context.applicationContext
         recentlyFinishedIds.add(id)
+        dismissedItemIds.remove(id)
+        lastEventSeqById[id] = eventSeq.incrementAndGet()
+        saveSelectedId(app, id)
+        setDismissed(app, false)
+        refresh(app, force = true)
+    }
+
+    fun dismissCurrent(context: Context) {
+        val app = context.applicationContext
+        val items = eligibleItems()
+        if (items.isEmpty()) {
+            dismiss(app)
+            return
+        }
+        val current = resolveSelectedItem(app, items)
+        dismissedItemIds.add(current.id)
+        recentlyFinishedIds.remove(current.id)
+        val remaining = eligibleItems()
+        if (remaining.isEmpty()) {
+            dismiss(app)
+            return
+        }
+        saveSelectedId(app, remaining.first().id)
+        setDismissed(app, false)
         refresh(app, force = true)
     }
 
     fun dismiss(context: Context) {
         val app = context.applicationContext
         recentlyFinishedIds.clear()
+        dismissedItemIds.clear()
         lastItemPostAt.clear()
         setDismissed(app, true)
         app.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
@@ -174,9 +209,43 @@ internal object LiveDownloadCard {
         refresh(app, force = true)
     }
 
+    fun buildForegroundNotification(context: Context, activeCount: Int): Notification {
+        val app = context.applicationContext
+        val items = eligibleItems()
+        if (items.isNotEmpty()) {
+            val current = resolveSelectedItem(app, items)
+            val currentIndex = items.indexOfFirst { it.id == current.id }.coerceAtLeast(0)
+            val activeNow = items.count { it.status in DownloadStatus.ACTIVELY_WORKING }
+            val appearance = DownloadAppearance.read(PreferenceManager.getDefaultSharedPreferences(app))
+            return if (shouldUsePromotedLiveUpdates(app)) {
+                buildPromotedNotification(
+                    context = app,
+                    item = current,
+                    index = currentIndex,
+                    totalCount = items.size,
+                    activeCount = activeNow,
+                    showProgress = appearance.notifProgress,
+                    showSpeed = appearance.notifSpeed
+                )
+            } else {
+                buildStandardShadeNotification(
+                    context = app,
+                    item = current,
+                    index = currentIndex,
+                    totalCount = items.size,
+                    activeCount = activeNow,
+                    showProgress = appearance.notifProgress,
+                    showSpeed = appearance.notifSpeed
+                )
+            }
+        }
+        return DownloadNotificationHelper.buildSummaryNotification(app, activeCount)
+    }
+
     fun refresh(context: Context, force: Boolean = false): Boolean {
         val app = context.applicationContext
         val nm = app.getSystemService(NotificationManager::class.java) ?: return false
+        syncStatusTransitions(app)
         val items = eligibleItems()
 
         // Keep per-item progress notifications cleared so all active items live in the unified card.
@@ -209,6 +278,7 @@ internal object LiveDownloadCard {
         recordPost(current.id, force)
 
         val currentIndex = items.indexOfFirst { it.id == current.id }.coerceAtLeast(0)
+        val activeNow = items.count { it.status in DownloadStatus.ACTIVELY_WORKING }
         val appearance = DownloadAppearance.read(PreferenceManager.getDefaultSharedPreferences(app))
         val notification = if (shouldUsePromotedLiveUpdates(app)) {
             buildPromotedNotification(
@@ -216,6 +286,7 @@ internal object LiveDownloadCard {
                 item = current,
                 index = currentIndex,
                 totalCount = items.size,
+                activeCount = activeNow,
                 showProgress = appearance.notifProgress,
                 showSpeed = appearance.notifSpeed
             )
@@ -225,6 +296,7 @@ internal object LiveDownloadCard {
                 item = current,
                 index = currentIndex,
                 totalCount = items.size,
+                activeCount = activeNow,
                 showProgress = appearance.notifProgress,
                 showSpeed = appearance.notifSpeed
             )
@@ -233,6 +305,33 @@ internal object LiveDownloadCard {
         // Update in-place without cancel() so Android 16 keeps the Live Update anchored smoothly.
         nm.notify(NOTIFICATION_ID, notification)
         return true
+    }
+
+    private fun syncStatusTransitions(context: Context) {
+        val all = FluxGetDownloadManager.downloadsFlow.value
+        val existingIds = HashSet<Int>(all.size)
+        var latestChangedId = -1
+        for (item in all) {
+            existingIds.add(item.id)
+            val prev = lastStatusById.put(item.id, item.status)
+            if (statusTrackingSeeded && prev != item.status) {
+                val isInteresting = item.status in DownloadStatus.NOT_FINISHED ||
+                    item.status == DownloadStatus.COMPLETE ||
+                    item.status == DownloadStatus.FAILED
+                if (isInteresting) {
+                    lastEventSeqById[item.id] = eventSeq.incrementAndGet()
+                    dismissedItemIds.remove(item.id)
+                    latestChangedId = item.id
+                }
+            }
+        }
+        lastStatusById.keys.retainAll(existingIds)
+        lastEventSeqById.keys.retainAll(existingIds)
+        statusTrackingSeeded = true
+        if (latestChangedId != -1) {
+            saveSelectedId(context, latestChangedId)
+            setDismissed(context, false)
+        }
     }
 
     private fun shouldPost(itemId: Int): Boolean {
@@ -262,6 +361,7 @@ internal object LiveDownloadCard {
 
     private fun cancelAndReset(context: Context) {
         recentlyFinishedIds.clear()
+        dismissedItemIds.clear()
         lastItemPostAt.clear()
         setDismissed(context, false)
         context.getSystemService(NotificationManager::class.java)?.cancel(NOTIFICATION_ID)
@@ -271,13 +371,20 @@ internal object LiveDownloadCard {
         val all = FluxGetDownloadManager.downloadsFlow.value
         val existingIds = all.asSequence().map { it.id }.toHashSet()
         recentlyFinishedIds.retainAll(existingIds)
+        dismissedItemIds.retainAll(existingIds)
         return all
-            .filter { it.status in DownloadStatus.NOT_FINISHED || it.id in recentlyFinishedIds }
-            .sortedByDescending { item ->
-                item.completedAt.takeIf { it > 0L }
-                    ?: item.startedAt.takeIf { it > 0L }
-                    ?: item.queueOrder
+            .filter {
+                it.id !in dismissedItemIds &&
+                    (it.status in DownloadStatus.NOT_FINISHED || it.id in recentlyFinishedIds)
             }
+            .sortedWith(
+                compareByDescending<DownloadItem> { lastEventSeqById[it.id] ?: 0L }
+                    .thenByDescending { item ->
+                        item.completedAt.takeIf { it > 0L }
+                            ?: item.startedAt.takeIf { it > 0L }
+                            ?: item.queueOrder
+                    }
+            )
     }
 
     private fun hasActiveDownload(): Boolean =
@@ -328,6 +435,7 @@ internal object LiveDownloadCard {
         item: DownloadItem,
         index: Int,
         totalCount: Int,
+        activeCount: Int,
         showProgress: Boolean,
         showSpeed: Boolean
     ): Notification {
@@ -335,7 +443,8 @@ internal object LiveDownloadCard {
         val darkSurface = isNightMode(context)
         val openListPi = openDownloadsPendingIntent(context)
         val openItemPi = openItemPendingIntent(context, item)
-        val dismissPi = liveActionPendingIntent(context, DownloadActionReceiver.ACTION_LIVE_DISMISS, REQ_DISMISS)
+        val dismissAllPi = liveActionPendingIntent(context, DownloadActionReceiver.ACTION_LIVE_DISMISS, REQ_DISMISS)
+        val dismissCurrentPi = liveActionPendingIntent(context, DownloadActionReceiver.ACTION_LIVE_DISMISS_CURRENT, REQ_DISMISS_CURRENT)
         val prevPi = liveActionPendingIntent(context, DownloadActionReceiver.ACTION_LIVE_PREV, REQ_PREV)
         val nextPi = liveActionPendingIntent(context, DownloadActionReceiver.ACTION_LIVE_NEXT, REQ_NEXT)
 
@@ -374,6 +483,15 @@ internal object LiveDownloadCard {
             display.shadeSubtitle
         }
 
+        val activeLabel = if (activeCount > 0) {
+            context.resources.getQuantityString(R.plurals.downloads_pulse_active, activeCount, activeCount)
+        } else ""
+        val collapsedSubtitle = if (activeCount > 1 || (totalCount > 1 && activeCount > 0)) {
+            if (cleanSubtitle.isNotEmpty()) "$cleanSubtitle \u2022 $activeLabel" else activeLabel
+        } else {
+            cleanSubtitle
+        }
+
         val expanded = RemoteViews(context.packageName, R.layout.notification_download_island).apply {
             setImageViewResource(R.id.island_thumb, categoryIcon)
             setTextViewText(R.id.island_title, item.filename)
@@ -389,13 +507,20 @@ internal object LiveDownloadCard {
 
             if (hasMultiple) {
                 setViewVisibility(R.id.island_pager, View.VISIBLE)
-                setTextViewText(R.id.island_counter, "${index + 1} / $totalCount")
+                setTextViewText(R.id.island_counter, "${index + 1}/$totalCount")
                 setOnClickPendingIntent(R.id.island_prev, prevPi)
                 setOnClickPendingIntent(R.id.island_next, nextPi)
             } else {
                 setViewVisibility(R.id.island_pager, View.GONE)
                 setOnClickPendingIntent(R.id.island_prev, noopPendingIntent(context))
                 setOnClickPendingIntent(R.id.island_next, noopPendingIntent(context))
+            }
+
+            if (activeLabel.isNotEmpty()) {
+                setViewVisibility(R.id.island_active_count, View.VISIBLE)
+                setTextViewText(R.id.island_active_count, activeLabel)
+            } else {
+                setViewVisibility(R.id.island_active_count, View.GONE)
             }
 
             if (showProgress) {
@@ -423,24 +548,18 @@ internal object LiveDownloadCard {
                 setViewVisibility(R.id.island_progress_section, View.GONE)
             }
 
-            if (display.isFailed) {
-                setViewVisibility(R.id.island_open, View.INVISIBLE)
-            } else {
-                setViewVisibility(R.id.island_open, View.VISIBLE)
-                setOnClickPendingIntent(R.id.island_open, if (display.isComplete) openItemPi else openListPi)
-            }
             setImageViewResource(R.id.island_primary_icon, primaryIcon)
             setInt(R.id.island_primary_icon, "setImageAlpha", primaryAlpha)
             setTextViewText(R.id.island_primary_label, primaryDesc)
             setContentDescription(R.id.island_primary, primaryDesc)
             setOnClickPendingIntent(R.id.island_primary, primaryPi)
-            setOnClickPendingIntent(R.id.island_dismiss, dismissPi)
+            setOnClickPendingIntent(R.id.island_dismiss, dismissCurrentPi)
         }
 
         val collapsed = RemoteViews(context.packageName, R.layout.notification_download_island_collapsed).apply {
             setImageViewResource(R.id.island_thumb, categoryIcon)
             setTextViewText(R.id.island_title, item.filename)
-            setTextViewText(R.id.island_subtitle, cleanSubtitle)
+            setTextViewText(R.id.island_subtitle, collapsedSubtitle)
 
             if (percentText.isNotEmpty()) {
                 setViewVisibility(R.id.island_percent, View.VISIBLE)
@@ -476,7 +595,6 @@ internal object LiveDownloadCard {
             setInt(R.id.island_primary, "setImageAlpha", primaryAlpha)
             setContentDescription(R.id.island_primary, primaryDesc)
             setOnClickPendingIntent(R.id.island_primary, primaryPi)
-            setOnClickPendingIntent(R.id.island_dismiss, dismissPi)
         }
 
         return NotificationCompat.Builder(context, FluxGetDownloadManager.CHANNEL_ID)
@@ -484,13 +602,14 @@ internal object LiveDownloadCard {
             .setColor(Color.WHITE)
             .setCustomContentView(collapsed)
             .setCustomBigContentView(expanded)
+            .setGroup(LIVE_GROUP_KEY)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setCategory(NotificationCompat.CATEGORY_PROGRESS)
             .setContentIntent(if (display.isComplete) openItemPi else openListPi)
-            .setDeleteIntent(dismissPi)
+            .setDeleteIntent(dismissAllPi)
             .build()
     }
 
@@ -503,6 +622,7 @@ internal object LiveDownloadCard {
         item: DownloadItem,
         index: Int,
         totalCount: Int,
+        activeCount: Int,
         showProgress: Boolean,
         showSpeed: Boolean
     ): Notification {
@@ -518,6 +638,12 @@ internal object LiveDownloadCard {
             maxChars = if (totalCount > 1) TITLE_MAX_MULTI else TITLE_MAX_SINGLE
         )
         val title = if (totalCount > 1) "$baseTitle \u2022 ${index + 1}/$totalCount" else baseTitle
+        val promotedSubtitle = if (activeCount > 1 || (totalCount > 1 && activeCount > 0)) {
+            val activeLabel = context.resources.getQuantityString(R.plurals.downloads_pulse_active, activeCount, activeCount)
+            "${display.liveSubtitle} \u2022 $activeLabel"
+        } else {
+            display.liveSubtitle
+        }
 
         val fillColor = when (display.barState) {
             BarState.PAUSED -> SEGMENT_PAUSED_FILL
@@ -529,7 +655,8 @@ internal object LiveDownloadCard {
             .setLargeIcon(fileArtworkBitmap(context, categoryIconRes(item)))
             .setColor(Color.WHITE)
             .setContentTitle(title)
-            .setContentText(display.liveSubtitle)
+            .setContentText(promotedSubtitle)
+            .setGroup(LIVE_GROUP_KEY)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(Notification.CATEGORY_PROGRESS)

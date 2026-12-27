@@ -23,7 +23,7 @@ import androidx.core.content.ContextCompat
 class DownloadForegroundService : LifecycleService() {
 
     companion object {
-        internal const val FOREGROUND_ID = 9001
+        internal const val FOREGROUND_ID = LiveDownloadCard.NOTIFICATION_ID
         private const val WAKE_LOCK_TIMEOUT_MS = 6 * 60 * 60 * 1000L
         private const val LONG_RETRY_WAIT_SEC = 60
 
@@ -109,7 +109,7 @@ class DownloadForegroundService : LifecycleService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        val notification = DownloadNotificationHelper.buildSummaryNotification(this, FluxGetDownloadManager.activeCount())
+        val notification = LiveDownloadCard.buildForegroundNotification(this, FluxGetDownloadManager.activeCount())
         val initialType = typeFor(FluxGetDownloadManager.downloadsFlow.value)
         if (!promote(notification, initialType) && !promote(notification, typeFor(emptyList()))) {
             DownloadBackgroundJobService.schedule(applicationContext)
@@ -117,7 +117,6 @@ class DownloadForegroundService : LifecycleService() {
             return START_NOT_STICKY
         }
 
-        val nm = getSystemService(NotificationManager::class.java)
         wakeLock?.let { if (!it.isHeld) it.acquire(WAKE_LOCK_TIMEOUT_MS) }
 
         if (stateJob?.isActive == true) return START_STICKY
@@ -135,12 +134,17 @@ class DownloadForegroundService : LifecycleService() {
                             if (holdWakeLock && !lock.isHeld) lock.acquire(WAKE_LOCK_TIMEOUT_MS)
                             if (!holdWakeLock && lock.isHeld) lock.release()
                         }
-                        val summary = DownloadNotificationHelper.buildSummaryNotification(this@DownloadForegroundService, activeCount)
-                        if (type != currentType) promote(summary, type)
-                        nm.notify(FOREGROUND_ID, summary)
+                        if (type != currentType) {
+                            val currentNotif = LiveDownloadCard.buildForegroundNotification(this@DownloadForegroundService, activeCount)
+                            promote(currentNotif, type)
+                        } else {
+                            LiveDownloadCard.refresh(this@DownloadForegroundService, force = true)
+                        }
                     } else {
                         wakeLock?.let { if (it.isHeld) it.release() }
                         delay(1000)
+                        stopForeground(STOP_FOREGROUND_DETACH)
+                        LiveDownloadCard.refresh(this@DownloadForegroundService, force = true)
                         stopSelf()
                     }
                 }

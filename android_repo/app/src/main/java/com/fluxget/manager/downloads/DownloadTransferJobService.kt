@@ -74,10 +74,9 @@ class DownloadTransferJobService : JobService() {
         setNotification(
             params,
             DownloadForegroundService.FOREGROUND_ID,
-            DownloadNotificationHelper.buildSummaryNotification(this, initialCount),
-            JOB_END_NOTIFICATION_POLICY_REMOVE
+            LiveDownloadCard.buildForegroundNotification(this, initialCount),
+            JOB_END_NOTIFICATION_POLICY_DETACH
         )
-        val nm = getSystemService(NotificationManager::class.java)
         scope.launch {
             FluxGetDownloadManager.init(applicationContext).join()
             FluxGetDownloadManager.downloadsFlow
@@ -85,9 +84,10 @@ class DownloadTransferJobService : JobService() {
                 .distinctUntilChanged()
                 .collectLatest { count ->
                     if (count > 0) {
-                        nm?.notify(DownloadForegroundService.FOREGROUND_ID, DownloadNotificationHelper.buildSummaryNotification(this@DownloadTransferJobService, count))
+                        LiveDownloadCard.refresh(this@DownloadTransferJobService, force = true)
                     } else {
                         delay(1500L)
+                        LiveDownloadCard.refresh(this@DownloadTransferJobService, force = true)
                         running = false
                         jobFinished(params, false)
                     }

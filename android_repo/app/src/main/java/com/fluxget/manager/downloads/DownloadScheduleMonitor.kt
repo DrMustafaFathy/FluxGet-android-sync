@@ -98,7 +98,7 @@ class DownloadScheduleWorker(appContext: Context, params: WorkerParameters) :
 
     private fun foregroundInfo(): ForegroundInfo {
         FluxGetDownloadManager.createNotificationChannel(applicationContext)
-        val notification = DownloadNotificationHelper.buildSummaryNotification(applicationContext, 0)
+        val notification = LiveDownloadCard.buildForegroundNotification(applicationContext, 0)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ForegroundInfo(
                 DownloadForegroundService.FOREGROUND_ID,

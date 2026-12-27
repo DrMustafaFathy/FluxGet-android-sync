@@ -12,9 +12,10 @@ class DownloadActionReceiver : BroadcastReceiver() {
         const val ACTION_RETRY        = "com.fluxget.manager.DOWNLOAD_RETRY"
         const val ACTION_CANCEL       = "com.fluxget.manager.DOWNLOAD_CANCEL"
         const val ACTION_DISMISS      = "com.fluxget.manager.DOWNLOAD_DISMISS"
-        const val ACTION_LIVE_PREV    = "com.fluxget.manager.LIVE_PREV"
-        const val ACTION_LIVE_NEXT    = "com.fluxget.manager.LIVE_NEXT"
-        const val ACTION_LIVE_DISMISS = "com.fluxget.manager.LIVE_DISMISS"
+        const val ACTION_LIVE_PREV            = "com.fluxget.manager.LIVE_PREV"
+        const val ACTION_LIVE_NEXT            = "com.fluxget.manager.LIVE_NEXT"
+        const val ACTION_LIVE_DISMISS         = "com.fluxget.manager.LIVE_DISMISS"
+        const val ACTION_LIVE_DISMISS_CURRENT = "com.fluxget.manager.LIVE_DISMISS_CURRENT"
         const val EXTRA_ID = "download_id"
     }
 
@@ -23,6 +24,17 @@ class DownloadActionReceiver : BroadcastReceiver() {
         val appContext = context.applicationContext
         if (action == ACTION_LIVE_DISMISS) {
             LiveDownloadCard.dismiss(appContext)
+            return
+        }
+        if (action == ACTION_LIVE_DISMISS_CURRENT) {
+            val pendingResult = goAsync()
+            FluxGetDownloadManager.init(appContext).invokeOnCompletion {
+                try {
+                    LiveDownloadCard.dismissCurrent(appContext)
+                } finally {
+                    pendingResult.finish()
+                }
+            }
             return
         }
         if (action == ACTION_LIVE_PREV || action == ACTION_LIVE_NEXT) {

@@ -198,22 +198,24 @@
                 android:tint="@color/island_shade_icon_tint" />
         </LinearLayout>
 
+        <TextView
+            android:id="@+id/island_active_count"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="6dp"
+            android:ellipsize="end"
+            android:fontFamily="sans-serif-medium"
+            android:includeFontPadding="false"
+            android:maxLines="1"
+            android:singleLine="true"
+            android:textColor="@color/island_shade_label"
+            android:textSize="11sp"
+            android:visibility="gone" />
+
         <FrameLayout
             android:layout_width="0dp"
             android:layout_height="1dp"
             android:layout_weight="1" />
-
-        <ImageView
-            android:id="@+id/island_open"
-            android:layout_width="32dp"
-            android:layout_height="32dp"
-            android:layout_marginEnd="6dp"
-            android:background="@drawable/bg_island_shade_glass_circle"
-            android:contentDescription="@string/action_open"
-            android:padding="8dp"
-            android:scaleType="fitCenter"
-            android:src="@drawable/ic_island_open"
-            android:tint="@color/island_shade_icon_tint" />
 
         <ImageView
             android:id="@+id/island_dismiss"

@@ -23,6 +23,7 @@ import com.fluxget.manager.util.get
 internal object DownloadNotificationHelper {
 
     const val DOWNLOAD_GROUP_KEY = "com.fluxget.manager.downloads.GROUP"
+    const val EVENT_GROUP_KEY = "com.fluxget.manager.downloads.EVENTS"
     private const val COMPLETE_TAG = "com.fluxget.manager.downloads.COMPLETE"
     private const val ACTION_OPEN_DOWNLOAD = "com.fluxget.manager.downloads.OPEN"
     private const val PROGRESS_NOTIFY_INTERVAL_MS = 1000L
@@ -136,8 +137,7 @@ internal object DownloadNotificationHelper {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setContentIntent(downloadsPi)
-            .setGroup(DOWNLOAD_GROUP_KEY)
-            .setGroupSummary(true)
+            .setGroup(LiveDownloadCard.LIVE_GROUP_KEY)
             .build()
     }
 
@@ -528,6 +528,7 @@ internal object DownloadNotificationHelper {
             .setSmallIcon(R.drawable.ic_notification_24)
             .setContentTitle(title)
             .setContentText(subtitle)
+            .setGroup(EVENT_GROUP_KEY)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setOngoing(false)
@@ -561,7 +562,7 @@ internal object DownloadNotificationHelper {
             .setSmallIcon(R.drawable.ic_notification_24)
             .setContentTitle(title)
             .setContentText(subtitle)
-            .setGroup(DOWNLOAD_GROUP_KEY)
+            .setGroup(EVENT_GROUP_KEY)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setContentIntent(downloadsPi)
@@ -586,7 +587,7 @@ internal object DownloadNotificationHelper {
             .setSmallIcon(R.drawable.ic_notification_24)
             .setContentTitle(item.filename)
             .setContentText(retryText)
-            .setGroup(DOWNLOAD_GROUP_KEY)
+            .setGroup(EVENT_GROUP_KEY)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setOngoing(false)
