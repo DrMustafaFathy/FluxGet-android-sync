@@ -158,4 +158,13 @@ class AdBlockManagerTest {
         assertFalse(parsed.cosmeticSelectors.contains(".adsbygoogle"))
         assertFalse(parsed.cosmeticSelectors.any { it.contains(":has(") })
     }
+
+    @Test
+    fun antiAdblockFirstPartyPathBlocking() {
+        assertTrue(AdBlockManager.shouldBlockSubresourcePath("pahe.plus", "/_ac/s/cm"))
+        assertTrue(AdBlockManager.shouldBlockSubresourcePath("intercelestial.com", "/_ac/s/cm?v=2"))
+        assertTrue(AdBlockManager.shouldBlockSubresourcePath("example.com", "/anti-adblock.js"))
+        assertFalse(AdBlockManager.shouldBlockSubresourcePath("github.com", "/_ac/s/cm"))
+    }
 }
+

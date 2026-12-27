@@ -126,7 +126,12 @@ object AdBlockManager {
         "/apu.php",
         "/interstitial.js",
         "/directlink",
-        "/_ac/s/"
+        "/_ac/",
+        "/antiadblock",
+        "/anti-adblock",
+        "/adblock-detect",
+        "/fuckadblock",
+        "/blockadblock"
     )
 
     // High-confidence popup/redirect URL hints when triggered cross-origin
@@ -604,7 +609,8 @@ object AdBlockManager {
         val dest = headers?.entries?.firstOrNull { it.key.equals("Sec-Fetch-Dest", true) }?.value?.lowercase().orEmpty()
         val accept = headers?.entries?.firstOrNull { it.key.equals("Accept", true) }?.value?.lowercase().orEmpty()
         return when {
-            dest == "script" || dest == "worker" || dest == "sharedworker" || JS_EXTS.any { path.endsWith(it) } ->
+            dest == "script" || dest == "worker" || dest == "sharedworker" ||
+                JS_EXTS.any { path.endsWith(it) } || path.contains("/_ac/") ->
                 WebResourceResponse("application/javascript", "utf-8", 200, "OK", emptyMap(), ByteArrayInputStream(EMPTY_JS_BYTES))
             dest == "style" || accept.startsWith("text/css") || CSS_EXTS.any { path.endsWith(it) } ->
                 WebResourceResponse("text/css", "utf-8", 200, "OK", emptyMap(), ByteArrayInputStream(ByteArray(0)))
@@ -856,8 +862,8 @@ object AdBlockManager {
 
         return """
             (function() {
-                if (window.__fgAdBlockEngineV3) return;
-                window.__fgAdBlockEngineV3 = true;
+                if (window.__fgAdBlockEngineV4) return;
+                window.__fgAdBlockEngineV4 = true;
 
                 var blockedHosts = $blockedHostsJson;
                 var popupPathRe = /\/(popunder|clickunder|afu\.php|apu\.php|aclick|adclick|smartlink|directlink)/i;
@@ -1049,12 +1055,41 @@ object AdBlockManager {
                     }, true);
                 } catch(e) {}
 
-                /* 3. Stealth Cosmetic CSS (no bait selectors!) + Anti-Adblock Modal Remover */
+                /* 3. Stealth Cosmetic CSS (no bait selectors!) + Shadow-DOM Anti-Adblock Wall Remover */
+                var capturedShadows = [];
+                try {
+                    var origAttachShadow = Element.prototype.attachShadow;
+                    if (origAttachShadow) {
+                        var wrappedAttachShadow = function(init) {
+                            // Keep original mode intact so closed shadow roots stay closed to page scripts
+                            var root = origAttachShadow.call(this, init);
+                            try {
+                                if (capturedShadows.length > 80) {
+                                    capturedShadows = capturedShadows.filter(function(item) {
+                                        return item && item.host && item.host.isConnected;
+                                    });
+                                }
+                                capturedShadows.push({ host: this, root: root });
+                                if (typeof removeOverlays === 'function') {
+                                    setTimeout(removeOverlays, 50);
+                                }
+                            } catch(e) {}
+                            return root;
+                        };
+                        try {
+                            Object.defineProperty(wrappedAttachShadow, 'toString', { value: function() { return 'function attachShadow() { [native code] }'; } });
+                        } catch(e) {}
+                        Element.prototype.attachShadow = wrappedAttachShadow;
+                    }
+                } catch(e) {}
+
                 var cssText = $cssJson;
-                function injectCss() {
+                function injectCss(targetRoot) {
                     try {
-                        if (document.getElementById('__fg_adblock_css')) return;
-                        var root = document.head || document.documentElement;
+                        var doc = targetRoot || document;
+                        if (!doc || (doc.getElementById && doc.getElementById('__fg_adblock_css'))) return;
+                        if (doc.querySelector && doc.querySelector('#__fg_adblock_css')) return;
+                        var root = targetRoot ? targetRoot : (document.head || document.documentElement);
                         if (!root) return;
                         var st = document.createElement('style');
                         st.id = '__fg_adblock_css';
@@ -1070,44 +1105,109 @@ object AdBlockManager {
                     '[id*="anti-adblock" i]', '[class*="adblock-warning" i]',
                     '[id*="adblock-warning" i]', '#adblock-notice', '.adblock-notice'
                 ];
-                var antiAdblockTextRe = /(disable your ad ?blocker|turn off (?:your )?ad ?blocker|ad ?blocker? detected|please disable adblock|إيقاف مانع الإعلانات|تعطيل مانع الإعلانات|تم اكتشاف مانع الإعلانات)/i;
+                var antiAdblockTextRe = /(disable (?:your )?ad ?blocker|turn off (?:your )?ad ?blocker|ad ?blocker? detected|please disable ad ?block|we noticed you.?re using an ad ?blocker|whitelist (?:this|our) site|support us by disabling|إيقاف مانع الإعلانات|تعطيل مانع الإعلانات|تم اكتشاف مانع الإعلانات|أوقف مانع الإعلانات)/i;
 
-                function removeOverlays() {
+                function containsCaptcha(el) {
+                    try {
+                        return !!(el.querySelector && el.querySelector(
+                            'iframe[src*="captcha"], iframe[src*="turnstile"], iframe[src*="challenges.cloudflare"], .cf-turnstile, .g-recaptcha, .h-captcha'
+                        ));
+                    } catch(e) {
+                        return false;
+                    }
+                }
+
+                function hideNode(el) {
+                    if (!el || el === document.body || el === document.documentElement) return false;
+                    if (containsCaptcha(el)) return false;
+                    try {
+                        if (el.style && el.style.display === 'none' && el.style.visibility === 'hidden') return false;
+                        el.style.setProperty('display', 'none', 'important');
+                        el.style.setProperty('visibility', 'hidden', 'important');
+                        el.style.setProperty('pointer-events', 'none', 'important');
+                        return true;
+                    } catch(e) {
+                        return false;
+                    }
+                }
+
+                function scanRootForOverlays(root, hostEl) {
                     var hidAny = false;
+                    if (!root || !root.querySelectorAll) return false;
                     try {
                         for (var s = 0; s < overlaySelectors.length; s++) {
-                            var nodes = document.querySelectorAll(overlaySelectors[s]);
+                            var nodes = root.querySelectorAll(overlaySelectors[s]);
                             for (var i = 0; i < nodes.length; i++) {
-                                var el = nodes[i];
-                                if (el && el.style.display !== 'none') {
-                                    el.style.setProperty('display', 'none', 'important');
-                                    el.style.setProperty('visibility', 'hidden', 'important');
-                                    hidAny = true;
-                                }
+                                if (hideNode(nodes[i])) hidAny = true;
                             }
                         }
-                        var fixed = document.querySelectorAll('div, section, aside');
+                        // For Shadow DOM walls (AntiAdblock Core), check the whole shadow text directly
+                        if (hostEl && hostEl.isConnected && !containsCaptcha(root)) {
+                            var stxt = '';
+                            try {
+                                stxt = String(root.textContent || '').trim();
+                            } catch(e) {}
+                            if (stxt.length > 10 && stxt.length < 1800 && antiAdblockTextRe.test(stxt)) {
+                                if (hideNode(hostEl)) hidAny = true;
+                                return hidAny;
+                            }
+                        }
+                        var fixed = root.querySelectorAll('div, section, aside, dialog, [role="dialog"]');
                         for (var j = 0; j < fixed.length && j < 400; j++) {
                             var node = fixed[j];
-                            if (!node || node === document.body || node.style.display === 'none') continue;
+                            if (!node || node === document.body || (node.style && node.style.display === 'none')) continue;
                             var cs = window.getComputedStyle(node);
-                            if (cs.position !== 'fixed' && cs.position !== 'absolute') continue;
+                            if (cs.position !== 'fixed' && cs.position !== 'absolute' && node.tagName !== 'DIALOG' && node.getAttribute('role') !== 'dialog') continue;
                             var z = parseInt(cs.zIndex, 10) || 0;
-                            if (z < 99) continue;
+                            if (z < 50 && node.tagName !== 'DIALOG' && node.getAttribute('role') !== 'dialog') continue;
                             var rect = node.getBoundingClientRect();
-                            if (rect.width < window.innerWidth * 0.45 || rect.height < window.innerHeight * 0.25) continue;
-                            var txt = (node.innerText || '').trim();
-                            if (txt.length > 0 && txt.length < 900 && antiAdblockTextRe.test(txt)) {
-                                node.style.setProperty('display', 'none', 'important');
-                                node.style.setProperty('visibility', 'hidden', 'important');
-                                hidAny = true;
+                            if (rect.width < window.innerWidth * 0.4 && rect.height < window.innerHeight * 0.2) continue;
+                            var txt = (node.innerText || node.textContent || '').trim();
+                            if (txt.length > 0 && txt.length < 1500 && antiAdblockTextRe.test(txt)) {
+                                if (hideNode(node)) hidAny = true;
                             }
                         }
-                        if (hidAny) {
-                            if (document.body) document.body.style.setProperty('overflow', 'auto', 'important');
-                            if (document.documentElement) document.documentElement.style.setProperty('overflow', 'auto', 'important');
+                    } catch(e) {}
+                    return hidAny;
+                }
+
+                function clearBodyLocks() {
+                    try {
+                        if (document.body) {
+                            document.body.style.setProperty('overflow', 'auto', 'important');
+                            document.body.style.setProperty('pointer-events', 'auto', 'important');
+                            if (document.body.style.filter && document.body.style.filter.indexOf('blur') !== -1) {
+                                document.body.style.setProperty('filter', 'none', 'important');
+                            }
+                        }
+                        if (document.documentElement) {
+                            document.documentElement.style.setProperty('overflow', 'auto', 'important');
+                        }
+                        var children = document.body ? document.body.children : [];
+                        for (var k = 0; k < children.length; k++) {
+                            var ch = children[k];
+                            if (ch && ch.style && ch.style.filter && ch.style.filter.indexOf('blur') !== -1) {
+                                ch.style.setProperty('filter', 'none', 'important');
+                            }
                         }
                     } catch(e) {}
+                }
+
+                function removeOverlays() {
+                    var hidAny = scanRootForOverlays(document, null);
+                    try {
+                        for (var i = capturedShadows.length - 1; i >= 0; i--) {
+                            var entry = capturedShadows[i];
+                            if (!entry || !entry.host || !entry.host.isConnected) {
+                                capturedShadows.splice(i, 1);
+                                continue;
+                            }
+                            if (scanRootForOverlays(entry.root, entry.host)) hidAny = true;
+                        }
+                    } catch(e) {}
+                    if (hidAny) {
+                        clearBodyLocks();
+                    }
                 }
 
                 injectCss();
@@ -1128,7 +1228,7 @@ object AdBlockManager {
                         debounce = setTimeout(function() {
                             debounce = null;
                             removeOverlays();
-                        }, 250);
+                        }, 200);
                     });
                     if (document.documentElement) {
                         obs.observe(document.documentElement, { childList: true, subtree: true });
