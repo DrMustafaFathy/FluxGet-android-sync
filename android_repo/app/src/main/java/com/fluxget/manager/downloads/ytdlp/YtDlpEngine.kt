@@ -15,9 +15,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.roundToLong
 
 sealed class YtDlpInfoResult {
     data class Success(val info: YtDlpMediaInfo) : YtDlpInfoResult()
@@ -56,6 +58,7 @@ object YtDlpEngine {
     private val initMutex = Mutex()
     private val updateMutex = Mutex()
     private val cancelledIds = ConcurrentHashMap.newKeySet<Int>()
+    private val activeCancelHooks = ConcurrentHashMap<Int, () -> Unit>()
 
     @Volatile
     private var initialized = false
@@ -196,8 +199,22 @@ object YtDlpEngine {
 
     fun cancelProcess(downloadId: Int) {
         cancelledIds.add(downloadId)
+        activeCancelHooks.remove(downloadId)?.let { hook -> runCatching { hook() } }
         cancelProcessById("$PROCESS_PREFIX$downloadId")
     }
+
+    fun registerCancelHook(downloadId: Int, hook: () -> Unit) {
+        activeCancelHooks[downloadId] = hook
+        if (downloadId in cancelledIds) {
+            activeCancelHooks.remove(downloadId)?.let { runCatching { it() } }
+        }
+    }
+
+    fun unregisterCancelHook(downloadId: Int) {
+        activeCancelHooks.remove(downloadId)
+    }
+
+    fun isCancelled(downloadId: Int): Boolean = downloadId in cancelledIds
 
     fun cancelProcessById(processId: String) {
         runCatching { YoutubeDL.getInstance().destroyProcessById(processId) }
@@ -207,6 +224,127 @@ object YtDlpEngine {
 
     fun clearCancelled(downloadId: Int) {
         cancelledIds.remove(downloadId)
+    }
+
+    /**
+     * Uses `yt-dlp --dump-single-json -f <selector>` strictly as an extractor to retrieve
+     * direct HTTPS stream URLs, exact `http_headers`, and sizes so [YtDlpDirectDownloader]
+     * can download them natively with exact real-time byte & speed tracking.
+     *
+     * Returns `null` when streams are non-direct (e.g. HLS/DASH), FFmpeg is missing for
+     * merging/audio conversion, or extraction fails — letting callers fall back seamlessly
+     * to [download].
+     */
+    suspend fun resolveDirectStreams(
+        context: Context,
+        downloadId: Int,
+        sourceUrl: String,
+        formatSelector: String,
+        targetExtension: String,
+        extractAudioFormat: String? = null
+    ): YtDlpDirectPlan? = withContext(Dispatchers.IO) {
+        val matched = YtFbUrlMatcher.extractYouTube(sourceUrl) ?: return@withContext null
+        val appContext = context.applicationContext
+        if (!ensureInitialized(appContext)) return@withContext null
+        if (downloadId in cancelledIds) return@withContext null
+
+        val primaryFormat = resolveFormat(formatSelector, targetExtension, extractAudioFormat, ffmpegReady)
+        val processId = "$PROCESS_PREFIX$downloadId"
+
+        try {
+            val request = YoutubeDLRequest(matched.url).apply {
+                addOption("-f", primaryFormat)
+                addOption("--dump-single-json")
+                addOption("--no-playlist")
+                addOption("--no-warnings")
+                addOption("--skip-download")
+                addOption("--socket-timeout", "20")
+                addOption("--retries", "1")
+                applyJsOptions(appContext, useJsRuntime = true, useRemoteComponents = true)
+            }
+            val response = YoutubeDL.getInstance().execute(request, processId)
+            if (downloadId in cancelledIds) return@withContext null
+            val jsonText = response.out.orEmpty().trim()
+            if (response.exitCode != 0 || jsonText.isEmpty()) return@withContext null
+
+            val root = JSONObject(jsonText)
+            val durationSec = root.optDouble("duration", -1.0)
+                .takeIf { it.isFinite() && it > 0.0 }
+                ?.roundToLong()
+
+            val streams = parseDirectStreams(root) ?: return@withContext null
+            if (streams.isEmpty()) return@withContext null
+
+            val needsFfmpeg = streams.size >= 2 || extractAudioFormat != null
+            if (needsFfmpeg && !YtDlpFfmpegRunner.isAvailable(appContext)) {
+                return@withContext null
+            }
+
+            YtDlpDirectPlan(
+                streams = streams,
+                targetExtension = targetExtension.ifBlank { "mp4" },
+                extractAudioFormat = extractAudioFormat,
+                durationSeconds = durationSec
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (t: Throwable) {
+            Log.i(TAG, "Direct stream resolution skipped (${t.javaClass.simpleName}): ${t.message}")
+            null
+        }
+    }
+
+    private fun parseDirectStreams(root: JSONObject): List<YtDlpDirectStream>? {
+        val reqArr = root.optJSONArray("requested_formats")
+        if (reqArr != null && reqArr.length() > 0) {
+            val list = ArrayList<YtDlpDirectStream>(reqArr.length())
+            for (i in 0 until reqArr.length()) {
+                val obj = reqArr.optJSONObject(i) ?: return null
+                val stream = parseSingleStream(obj, fallbackHeaders = root.optJSONObject("http_headers"))
+                    ?: return null
+                list.add(stream)
+            }
+            return list
+        }
+        val single = parseSingleStream(root, fallbackHeaders = null) ?: return null
+        return listOf(single)
+    }
+
+    private fun parseSingleStream(obj: JSONObject, fallbackHeaders: JSONObject?): YtDlpDirectStream? {
+        val url = obj.optString("url").takeIf { it.startsWith("https://", true) || it.startsWith("http://", true) }
+            ?: return null
+        val protocol = obj.optString("protocol").lowercase()
+        if (protocol.isNotEmpty() && protocol != "https" && protocol != "http") {
+            return null
+        }
+        // Reject manifest URLs even if protocol field is missing.
+        val lowerUrl = url.lowercase()
+        if (lowerUrl.contains(".m3u8") || lowerUrl.contains(".mpd") || lowerUrl.contains("/hls_playlist/")) {
+            return null
+        }
+        val headersObj = obj.optJSONObject("http_headers") ?: fallbackHeaders
+        val headers = LinkedHashMap<String, String>()
+        if (headersObj != null) {
+            val keys = headersObj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val value = headersObj.optString(key)
+                if (key.isNotBlank() && value.isNotBlank()) headers[key] = value
+            }
+        }
+        val filesize = obj.optLong("filesize", -1L).takeIf { it > 0L }
+            ?: obj.optLong("filesize_approx", -1L).takeIf { it > 0L }
+        val vcodec = obj.optString("vcodec").lowercase()
+        val acodec = obj.optString("acodec").lowercase()
+        val isAudio = (vcodec == "none" || vcodec.isEmpty()) && acodec != "none" && acodec.isNotEmpty()
+        val ext = obj.optString("ext").lowercase().ifBlank { if (isAudio) "m4a" else "mp4" }
+        return YtDlpDirectStream(
+            url = url,
+            extension = ext,
+            headers = headers,
+            expectedBytes = filesize,
+            isAudio = isAudio
+        )
     }
 
     suspend fun fetchInfo(

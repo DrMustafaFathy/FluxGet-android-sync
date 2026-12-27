@@ -186,9 +186,11 @@ internal object YtDlpDownloadJob {
             resumable = true,
             totalBytes = initialExpectedTotal,
             streamStage = StreamStage.NONE,
+            muxProgress = 0,
             errorMessage = null,
             speedBytesPerSec = 0L
         )
+        YtDlpEngine.clearCancelled(item.id)
         FluxGetDownloadManager.publish(item)
         FluxGetDownloadManager.persistDownload(item)
         DownloadNotificationHelper.showProgressNotification(context, item)
@@ -199,7 +201,120 @@ internal object YtDlpDownloadJob {
         var resetBaseline = false
         var keepStagingForResume = false
 
+        fun isStoppingOrCancelled(): Boolean =
+            DownloadLifecycle.isStopping(item.id) || YtDlpEngine.isCancelled(item.id) || FluxGetDownloadManager.isRemoved(item.id)
+
         try {
+            // Primary path: extract direct HTTPS URLs with yt-dlp, then download natively over
+            // FluxGet's multi-connection HTTP/1.1 engine with exact real-time bytes, speed, & ETA.
+            val directPlan = YtDlpEngine.resolveDirectStreams(
+                context = context,
+                downloadId = item.id,
+                sourceUrl = source.sourceUrl,
+                formatSelector = source.formatSelector,
+                targetExtension = ext,
+                extractAudioFormat = source.extractAudioFormat
+            )
+            if (isStoppingOrCancelled()) {
+                keepStagingForResume = true
+                DownloadLifecycle.settleStopped(context, item)
+                return
+            }
+
+            if (directPlan != null) {
+                val directResult = YtDlpDirectDownloader.downloadStreams(
+                    downloadId = item.id,
+                    plan = directPlan,
+                    stagingDir = stagingDir,
+                    stem = "yt_${item.id}",
+                    isCancelled = ::isStoppingOrCancelled,
+                    registerCancelHook = { hook -> YtDlpEngine.registerCancelHook(item.id, hook) },
+                    unregisterCancelHook = { YtDlpEngine.unregisterCancelHook(item.id) },
+                    onProgress = { downloaded, total, speedBps, stage ->
+                        val nextItem = synchronized(stateLock) {
+                            item = item.copy(
+                                status = DownloadStatus.DOWNLOADING,
+                                bytesDownloaded = downloaded,
+                                totalBytes = total,
+                                speedBytesPerSec = speedBps,
+                                streamStage = stage
+                            )
+                            item
+                        }
+                        FluxGetDownloadManager.publish(nextItem)
+                        DownloadNotificationHelper.showProgressNotificationThrottled(context, nextItem)
+                    }
+                )
+
+                if (isStoppingOrCancelled() || directResult is YtDlpDirectDownloadResult.Cancelled) {
+                    keepStagingForResume = true
+                    if (!FluxGetDownloadManager.isRemoved(item.id)) {
+                        DownloadLifecycle.settleStopped(context, item)
+                    }
+                    return
+                }
+
+                when (directResult) {
+                    is YtDlpDirectDownloadResult.Success -> {
+                        val readyFile = postProcessDirectFiles(
+                            context = context,
+                            downloadId = item.id,
+                            plan = directPlan,
+                            downloadedFiles = directResult.files,
+                            stagingDir = stagingDir,
+                            targetExt = ext,
+                            isCancelled = ::isStoppingOrCancelled,
+                            onStatus = { status, stage, muxPct ->
+                                val nextItem = synchronized(stateLock) {
+                                    item = item.copy(
+                                        status = status,
+                                        streamStage = stage,
+                                        muxProgress = muxPct,
+                                        speedBytesPerSec = 0L
+                                    )
+                                    item
+                                }
+                                FluxGetDownloadManager.publish(nextItem)
+                                DownloadNotificationHelper.showProgressNotificationThrottled(context, nextItem)
+                            }
+                        )
+                        if (isStoppingOrCancelled()) {
+                            keepStagingForResume = true
+                            if (!FluxGetDownloadManager.isRemoved(item.id)) {
+                                DownloadLifecycle.settleStopped(context, item)
+                            }
+                            return
+                        }
+                        if (readyFile != null && readyFile.isFile && readyFile.length() > 0L) {
+                            finalizeOutput(context, item, readyFile, stagingDir, placement)
+                            return
+                        }
+                        DownloadLog.w(item.id, "YTDLP") { "Direct FFmpeg post-process failed; falling back to yt-dlp" }
+                    }
+                    is YtDlpDirectDownloadResult.Fallback -> {
+                        DownloadLog.i(item.id, "YTDLP") { "Direct HTTP fallback to yt-dlp: ${directResult.reason}" }
+                    }
+                    is YtDlpDirectDownloadResult.Cancelled -> return
+                }
+
+                // Clean direct temp artifacts and reset item before seamless yt-dlp fallback.
+                runCatching { stagingDir.deleteRecursively() }
+                val resetItem = synchronized(stateLock) {
+                    tracker.reset()
+                    item = item.copy(
+                        status = DownloadStatus.CONNECTING,
+                        bytesDownloaded = 0L,
+                        totalBytes = initialExpectedTotal,
+                        speedBytesPerSec = 0L,
+                        streamStage = StreamStage.NONE,
+                        muxProgress = 0
+                    )
+                    item
+                }
+                FluxGetDownloadManager.publish(resetItem)
+            }
+
+            // Automatic zero-risk fallback for HLS/SABR/edge-case YouTube videos.
             val result = coroutineScope {
                 val diskPoller = launch(Dispatchers.IO) {
                     var lastSampleBytes = measureStagingBytes(stagingDir)
@@ -427,6 +542,76 @@ internal object YtDlpDownloadJob {
                 runCatching { stagingDir.deleteRecursively() }
             }
         }
+    }
+
+    private suspend fun postProcessDirectFiles(
+        context: Context,
+        downloadId: Int,
+        plan: YtDlpDirectPlan,
+        downloadedFiles: List<File>,
+        stagingDir: File,
+        targetExt: String,
+        isCancelled: () -> Boolean,
+        onStatus: (DownloadStatus, StreamStage, Int) -> Unit
+    ): File? {
+        if (downloadedFiles.isEmpty()) return null
+
+        val extractFmt = plan.extractAudioFormat?.lowercase()?.takeIf { it.isNotBlank() }
+        if (extractFmt != null) {
+            val sourceAudio = downloadedFiles.firstOrNull { f ->
+                val idx = downloadedFiles.indexOf(f)
+                plan.streams.getOrNull(idx)?.isAudio == true
+            } ?: downloadedFiles.first()
+            if (sourceAudio.extension.equals(extractFmt, ignoreCase = true) && extractFmt == "m4a") {
+                return sourceAudio
+            }
+            val outputFile = File(stagingDir, "yt_${downloadId}_out.$extractFmt")
+            onStatus(DownloadStatus.CONVERTING, StreamStage.AUDIO, 0)
+            val ok = YtDlpFfmpegRunner.extractAudio(
+                context = context,
+                inputFile = sourceAudio,
+                outputFile = outputFile,
+                targetAudioFormat = extractFmt,
+                durationSeconds = plan.durationSeconds,
+                isCancelled = isCancelled,
+                registerCancelHook = { hook -> YtDlpEngine.registerCancelHook(downloadId, hook) },
+                unregisterCancelHook = { YtDlpEngine.unregisterCancelHook(downloadId) },
+                onProgress = { pct -> onStatus(DownloadStatus.CONVERTING, StreamStage.AUDIO, pct) }
+            )
+            return if (ok) outputFile else null
+        }
+
+        if (downloadedFiles.size == 1) {
+            return downloadedFiles.first()
+        }
+
+        // Match video and audio by stream metadata rather than assuming array order.
+        val videoIdx = plan.streams.indexOfFirst { !it.isAudio }.takeIf { it in downloadedFiles.indices } ?: 0
+        val audioIdx = plan.streams.indexOfFirst { it.isAudio }.takeIf { it in downloadedFiles.indices && it != videoIdx }
+            ?: (if (videoIdx == 0) 1 else 0)
+        val videoFile = downloadedFiles[videoIdx]
+        val audioFile = downloadedFiles[audioIdx]
+        val mergedExt = when {
+            videoFile.extension.equals("webm", true) && audioFile.extension.equals("webm", true) -> "webm"
+            targetExt.equals("mp4", true) &&
+                videoFile.extension.equals("mp4", true) &&
+                (audioFile.extension.equals("m4a", true) || audioFile.extension.equals("mp4", true)) -> "mp4"
+            else -> "mkv"
+        }
+        val outputFile = File(stagingDir, "yt_${downloadId}_merged.$mergedExt")
+        onStatus(DownloadStatus.MUXING, StreamStage.MERGING, 0)
+        val ok = YtDlpFfmpegRunner.mergeVideoAndAudio(
+            context = context,
+            videoFile = videoFile,
+            audioFile = audioFile,
+            outputFile = outputFile,
+            durationSeconds = plan.durationSeconds,
+            isCancelled = isCancelled,
+            registerCancelHook = { hook -> YtDlpEngine.registerCancelHook(downloadId, hook) },
+            unregisterCancelHook = { YtDlpEngine.unregisterCancelHook(downloadId) },
+            onProgress = { pct -> onStatus(DownloadStatus.MUXING, StreamStage.MERGING, pct) }
+        )
+        return if (ok) outputFile else null
     }
 
     private suspend fun finalizeOutput(
